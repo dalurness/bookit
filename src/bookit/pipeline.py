@@ -222,13 +222,24 @@ def run(opts: Options) -> Path:
     parts.append((meta.title or "Opening", intro_path))
     for n, a in enumerate(adapted, start=1):
         path = audio_dir / f"{a.index + 1:03d}.wav"
+        sections_path = path.with_suffix(".sections.json")
         if not path.exists():
+            # Headings are not read aloud: chapter titles and sub-headings
+            # become chapter markers and jump points in the player instead.
             _log(f"speaking chapter {n}/{len(adapted)}: {a.title}")
-            pieces = [opts.voice.speak(speech.chapter_announcement(n, a.title)), silence(0.8)]
-            for para in speech.paragraphs(a.text):
-                pieces += [opts.voice.speak(para), silence(0.45)]
-            pieces.append(silence(1.2))
+            pieces: list[np.ndarray] = []
+            sections: list[dict] = []
+            samples = 0
+            for kind, value in speech.segments(a.text):
+                if kind == "section":
+                    sections.append({"title": value, "offset": round(samples / SAMPLE_RATE, 2)})
+                    continue
+                for chunk in (opts.voice.speak(value), silence(0.45)):
+                    pieces.append(chunk)
+                    samples += len(chunk)
+            pieces.append(silence(1.0))
             write_wav(path, np.concatenate(pieces))
+            sections_path.write_text(json.dumps(sections, indent=2))
         parts.append((a.title, path))
     if done("speech"):
         return work
@@ -236,10 +247,19 @@ def run(opts: Options) -> Path:
     # 9. package
     cover = _download_cover(meta.image, work)
     offsets: list[tuple[str, float, float]] = []
+    nested: list[dict] = []
     t = 0.0
     for title, path in parts:
         seconds = path.stat().st_size / 2 / SAMPLE_RATE  # 16-bit mono, header is negligible
         offsets.append((title, t, t + seconds))
+        sections_path = path.with_suffix(".sections.json")
+        subs = json.loads(sections_path.read_text()) if sections_path.exists() else []
+        nested.append({
+            "title": title,
+            "start": round(t, 2),
+            "end": round(t + seconds, 2),
+            "sections": [{"title": x["title"], "start": round(t + x["offset"], 2)} for x in subs],
+        })
         t += seconds
     out = work / f"{slug_for(final_url)}.m4a"
     _log("packaging")
@@ -257,7 +277,7 @@ def run(opts: Options) -> Path:
         "listing": info.model_dump(),
         "audio": out.name,
         "duration_seconds": round(t, 2),
-        "chapters": [{"title": ti, "start": round(s, 2), "end": round(e, 2)} for ti, s, e in offsets],
+        "chapters": nested,
         "models": sorted({a.model for a in adapted}),
         "cost_usd": round(ledger.spent, 4),
     }

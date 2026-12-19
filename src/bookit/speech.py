@@ -38,8 +38,26 @@ def normalize(text: str) -> str:
     return text.strip()
 
 
-def paragraphs(text: str) -> list[str]:
-    return [normalize(p) for p in re.split(r"\n\s*\n", text) if p.strip()]
+_SECTION = re.compile(r"^\[\[section:\s*(.+?)\]\]$")
+
+
+def segments(text: str) -> list[tuple[str, str]]:
+    """Split narration into ("speak", text) and ("section", title) segments.
+
+    Section markers are never spoken; they record where a sub-heading was so
+    the player can jump there.
+    """
+    out: list[tuple[str, str]] = []
+    for p in re.split(r"\n\s*\n", text):
+        p = p.strip()
+        if not p:
+            continue
+        m = _SECTION.match(p)
+        if m:
+            out.append(("section", m.group(1).strip()))
+        else:
+            out.append(("speak", normalize(p)))
+    return out
 
 
 def intro(title: str, author: str, site: str) -> str:
@@ -49,7 +67,3 @@ def intro(title: str, author: str, site: str) -> str:
     if site:
         parts.append(f"From {site}.")
     return " ".join(parts)
-
-
-def chapter_announcement(number: int, title: str) -> str:
-    return f"Chapter {number}. {title.rstrip('.')}."

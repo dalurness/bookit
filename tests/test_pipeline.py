@@ -100,3 +100,16 @@ def test_ledger_prices_and_budget():
 
     with pytest.raises(BudgetExceeded):
         ledger.check()
+
+
+def test_section_markers_are_not_spoken():
+    text = "First part.\n\n[[section: Probes]]\n\nSecond part."
+    assert speech.segments(text) == [("speak", "First part."), ("section", "Probes"), ("speak", "Second part.")]
+
+
+def test_model_markers_get_their_own_paragraph():
+    from bookit.ai_stages import clean_narration, spoken_words
+
+    out = clean_narration("Intro text.\n[[section: Liveness]]\nMore text.")
+    assert "\n\n[[section: Liveness]]\n\n" in out
+    assert spoken_words(out) == 4
