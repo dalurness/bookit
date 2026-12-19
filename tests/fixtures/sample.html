@@ -1,0 +1,17 @@
+<!doctype html><html><head><title>Pods Explained - Atlas</title>
+<meta property="og:title" content="Pods Explained"><meta name="author" content="Jane Writer">
+<meta property="article:published_time" content="2026-11-02"><meta property="og:image" content="https://example.com/cover.png">
+<meta property="og:site_name" content="Atlas"><meta name="description" content="What a pod is."></head>
+<body><nav>Home | About | Subscribe</nav><article><h1>Pods Explained</h1>
+<p>A <strong>Pod</strong> is the smallest unit you deploy. It wraps one or more containers that share a network namespace, and the scheduler places it on a node.</p>
+<h2>Why pods?</h2><p>Containers that must live together go in one pod. See <a href="https://k8s.io">the docs</a> for more detail on how this works in practice.</p>
+<ul><li>Shared IP address</li><li>Shared volumes</li><li>Scheduled as a unit</li></ul>
+<figure><img src="https://example.com/diagram.png" alt="A pod with two containers"><figcaption>Figure 1: a pod with a sidecar</figcaption></figure>
+<pre><code class="language-yaml">apiVersion: v1
+kind: Pod
+metadata:
+  name: web</code></pre>
+<h3>Service types</h3><table><thead><tr><th>Type</th><th>Reach</th></tr></thead><tbody><tr><td>ClusterIP</td><td>Inside the cluster</td></tr><tr><td>NodePort</td><td>Each node's IP</td></tr></tbody></table>
+<blockquote>Pods are cattle, not pets.</blockquote>
+<p>That is the whole idea, and the rest of Kubernetes builds on it in ways we will see next.</p></article>
+<footer>Copyright 2026 Atlas. Share on X.</footer></body></html>

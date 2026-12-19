@@ -1,0 +1,68 @@
+# Bookit model routing. Copy this file and pass it with --config to change
+# which model does which job. A model name starting with "ollama/" runs on the
+# local Ollama server (see [ollama]) instead of the Claude API.
+
+[budget]
+# The pipeline stops before any call that would start after this much has
+# been spent on one article.
+max_usd_per_article = 1.00
+
+[stages.triage]
+# Reads the outline; decides which chapters to narrate and which are dense.
+model = "claude-haiku-5-5"
+effort = "low"
+max_tokens = 4000
+
+[stages.describe_image]
+model = "claude-haiku-5-5"
+effort = "low"
+max_tokens = 1000
+
+[stages.adapt_plain]
+# Plain prose chapters: light edits only.
+model = "claude-haiku-5-5"
+effort = "low"
+max_tokens = 16000
+# Re-run on this model if the result fails the length check.
+escalate_to = "claude-sonnet-5-5"
+
+[stages.adapt_dense]
+# Chapters with code, tables or several images.
+model = "claude-sonnet-5-5"
+effort = "low"
+max_tokens = 16000
+escalate_to = "claude-sonnet-5-5"
+
+[stages.listing]
+# Library blurb and tags.
+model = "claude-haiku-5-5"
+effort = "low"
+max_tokens = 2000
+
+[adapt]
+# A rewrite shorter than this share of the chapter's prose (code excluded)
+# counts as summarizing and is retried on escalate_to.
+min_length_ratio = 0.85
+
+[ollama]
+url = "http://localhost:11434"
+
+# USD per million tokens, from Anthropic's price list (checked 2026-11).
+# Haiku 5.5's rate applies to prompts up to 100K tokens.
+[prices."claude-haiku-5-5"]
+input = 0.10
+output = 0.50
+cache_read = 0.01
+cache_write = 0.125
+
+[prices."claude-sonnet-5-5"]
+input = 2.00
+output = 10.00
+cache_read = 0.10
+cache_write = 2.50
+
+[prices."claude-opus-5-5"]
+input = 4.00
+output = 20.00
+cache_read = 0.20
+cache_write = 5.00
