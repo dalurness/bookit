@@ -1,0 +1,32 @@
+[project]
+name = "bookit"
+version = "0.1.0"
+description = "Turn a web article into an audiobook"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "anthropic>=2.23.0",
+    "httpx>=0.29.0",
+    "lxml>=6.2.1",
+    "numpy>=2.5.5",
+    "pydantic>=2.14.4",
+    "trafilatura>=2.4.0",
+]
+
+[project.scripts]
+bookit = "bookit:main"
+
+[project.optional-dependencies]
+local-tts = [
+    "kokoro-onnx>=0.6.1",
+    "soundfile>=0.14.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
