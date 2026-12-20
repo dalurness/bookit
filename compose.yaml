@@ -1,0 +1,75 @@
+# Bookit on one machine: Postgres, the Kokoro voice, the API (with the app)
+# and one worker. See "Run it locally" in the README.
+#
+#   docker compose up --build
+#   open http://localhost:8080
+#
+# With an NVIDIA GPU, add the GPU override for a much faster voice:
+#   docker compose -f compose.yaml -f compose.gpu.yaml up --build
+
+name: bookit
+
+x-bookit: &bookit
+  build: .
+  image: bookit:local
+  restart: unless-stopped
+  depends_on:
+    db:
+      condition: service_healthy
+  volumes:
+    - data:/data
+  environment:
+    BOOKIT_DATABASE_URL: postgresql+psycopg://bookit:bookit@db:5432/bookit
+    BOOKIT_PUBLIC_URL: ${BOOKIT_PUBLIC_URL:-http://localhost:8080}
+    # No email server locally: the sign-in page shows the link instead.
+    BOOKIT_DEV_LOGIN_LINKS: "1"
+    BOOKIT_SMTP_HOST: ${BOOKIT_SMTP_HOST:-}
+    # Encrypts the API keys users save. Leave empty and one is generated
+    # into the data volume on first start; set it to keep keys readable
+    # after the volume is wiped (make one with: docker compose run --rm api bookit-service gen-key).
+    BOOKIT_SECRET_KEY: ${BOOKIT_SECRET_KEY:-}
+    BOOKIT_TTS_URL: http://kokoro:8880
+    BOOKIT_VOICE: ${BOOKIT_VOICE:-af_heart}
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: bookit
+      POSTGRES_PASSWORD: bookit
+      POSTGRES_DB: bookit
+    volumes:
+      - pg:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bookit -d bookit"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  kokoro:
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8880:8880"  # optional: try voices at http://localhost:8880/web
+
+  api:
+    <<: *bookit
+    command: ["bookit-service", "api"]
+    ports:
+      - "${BOOKIT_PORT:-8080}:8000"
+
+  worker:
+    <<: *bookit
+    command: ["bookit-service", "worker"]
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started  # the API runs the database migrations
+      kokoro:
+        condition: service_started
+
+volumes:
+  data:
+  pg:

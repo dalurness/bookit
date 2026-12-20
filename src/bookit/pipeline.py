@@ -11,8 +11,9 @@ import hashlib
 import json
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
@@ -52,6 +53,14 @@ class Options:
     stop_after: str | None = None
     max_chapters: int | None = None
     estimate: bool = False  # print the expected AI cost after splitting, then stop
+    api_key: str | None = None  # Anthropic key for this run; None uses the environment
+    work_dir: Path | None = None  # use this directory instead of work_root/<slug>
+    log: Callable[[str], None] = field(default=lambda msg: print(msg, flush=True))
+    on_stage: Callable[[str], None] = field(default=lambda stage: None)  # called as each stage starts
+
+
+class NotAnArticle(Exception):
+    """Triage decided the page is not something worth narrating."""
 
 
 def slug_for(url: str) -> str:
@@ -69,17 +78,14 @@ def _clear_from(work: Path, stage: str) -> None:
                 p.unlink()
 
 
-def _log(msg: str) -> None:
-    print(msg, flush=True)
-
-
 def run(opts: Options) -> Path:
     is_file = Path(opts.source).exists()
     if is_file:
         url = normalize_url(opts.url) if opts.url else "file://" + str(Path(opts.source).resolve())
     else:
         url = normalize_url(opts.source)
-    work = opts.work_root / slug_for(url)
+    work = opts.work_dir or opts.work_root / slug_for(url)
+    _log, stage = opts.log, opts.on_stage
     work.mkdir(parents=True, exist_ok=True)
     if opts.redo:
         _clear_from(work, opts.redo)
@@ -89,7 +95,7 @@ def run(opts: Options) -> Path:
     costs_path = work / "costs.json"
     if costs_path.exists():
         ledger.calls = [Call(**c) for c in json.loads(costs_path.read_text())["calls"]]
-    router = Router(config, ledger)
+    router = Router(config, ledger, api_key=opts.api_key)
 
     def done(stage: str) -> bool:
         if opts.stop_after and STAGES.index(stage) >= STAGES.index(opts.stop_after):
@@ -99,6 +105,7 @@ def run(opts: Options) -> Path:
         return False
 
     # 1. fetch
+    stage("fetch")
     if not (work / "source.html").exists():
         if is_file:
             html, final_url = Path(opts.source).read_text(), url
@@ -113,6 +120,7 @@ def run(opts: Options) -> Path:
         return work
 
     # 2. extract
+    stage("extract")
     if not (work / "extracted.json").exists():
         _log("extracting the article")
         (work / "extracted.json").write_text(extract(html, final_url).model_dump_json(indent=2))
@@ -122,6 +130,7 @@ def run(opts: Options) -> Path:
         return work
 
     # 3. chapters
+    stage("chapters")
     if not (work / "chapters.json").exists():
         chs = chapters_mod.split(ex.blocks, meta.title)
         (work / "chapters.json").write_text(json.dumps([c.model_dump() for c in chs], indent=2))
@@ -134,6 +143,7 @@ def run(opts: Options) -> Path:
         return work
 
     # 4. triage
+    stage("triage")
     if not (work / "triage.json").exists():
         if opts.offline:
             tri = ai_stages.heuristic_triage(chs)
@@ -144,7 +154,7 @@ def run(opts: Options) -> Path:
         (work / "triage.json").write_text(tri.model_dump_json(indent=2))
     tri = Triage.model_validate_json((work / "triage.json").read_text())
     if not tri.is_article:
-        raise SystemExit(f"triage says this is not an article: {tri.notes}")
+        raise NotAnArticle(f"triage says this is not an article: {tri.notes}")
     plan = {p.index: p for p in tri.chapters}
     narrate = [c for c in chs if plan[c.index].action == "narrate"]
     if opts.max_chapters:
@@ -156,6 +166,7 @@ def run(opts: Options) -> Path:
         return work
 
     # 5. image descriptions
+    stage("images")
     if not (work / "images.json").exists():
         descriptions: dict[str, str] = {}
         if not opts.offline:
@@ -173,6 +184,7 @@ def run(opts: Options) -> Path:
         return work
 
     # 6. the listening rewrite
+    stage("adapt")
     adapted_dir = work / "adapted"
     adapted_dir.mkdir(exist_ok=True)
     min_ratio = config["adapt"]["min_length_ratio"]
@@ -198,6 +210,7 @@ def run(opts: Options) -> Path:
         return work
 
     # 7. library listing
+    stage("listing")
     if not (work / "listing.json").exists():
         if opts.offline:
             info = ListingInfo(blurb=meta.description, tags=[])
@@ -211,8 +224,9 @@ def run(opts: Options) -> Path:
         return work
 
     # 8. speech
+    stage("speech")
     if opts.voice is None:
-        raise SystemExit("no voice configured: pass --tts local or --tts http --tts-url ...")
+        raise ValueError("no voice configured: pass --tts local or --tts http --tts-url ...")
     audio_dir = work / "audio"
     audio_dir.mkdir(exist_ok=True)
     parts: list[tuple[str, Path]] = []
@@ -245,7 +259,8 @@ def run(opts: Options) -> Path:
         return work
 
     # 9. package
-    cover = _download_cover(meta.image, work)
+    stage("package")
+    cover = _download_cover(meta.image, work, _log)
     offsets: list[tuple[str, float, float]] = []
     nested: list[dict] = []
     t = 0.0
@@ -328,7 +343,7 @@ def print_estimate(chs: list[Chapter], config: dict) -> None:
     print(f"  {'estimated total (before thinking tokens, without caching)':<73} ${total:.4f}")
 
 
-def _download_cover(image_url: str, work: Path) -> Path | None:
+def _download_cover(image_url: str, work: Path, _log: Callable[[str], None] = print) -> Path | None:
     if not image_url.startswith("http"):
         return None
     try:

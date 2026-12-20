@@ -1,0 +1,12 @@
+# NVIDIA GPU for the voice (needs the NVIDIA Container Toolkit, or Docker
+# Desktop with WSL 2 GPU support on Windows).
+services:
+  kokoro:
+    image: ghcr.io/remsky/kokoro-fastapi-gpu:latest
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

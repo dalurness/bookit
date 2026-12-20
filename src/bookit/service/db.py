@@ -1,0 +1,161 @@
+"""Database tables and sessions (Postgres, SQLAlchemy 2).
+
+The schema is managed by Alembic (see migrations/); the API runs
+`alembic upgrade head` on start.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    create_engine,
+    func,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+from .settings import get_settings
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    type_annotation_map = {dict[str, Any]: JSONB, list[Any]: JSONB, datetime: DateTime(timezone=True)}
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, default=uuid.uuid4)
+    email: Mapped[str] = mapped_column(String(320), unique=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    # The user's Anthropic API key, AES-GCM encrypted (see crypto.py). Only the
+    # last four characters are kept in the clear, to show which key is saved.
+    anthropic_key_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
+    anthropic_key_hint: Mapped[str | None] = mapped_column(String(8))
+    anthropic_key_updated_at: Mapped[datetime | None]
+
+
+class LoginToken(Base):
+    """A one-time sign-in link. Only a hash of the token is stored."""
+
+    __tablename__ = "login_tokens"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    email: Mapped[str] = mapped_column(String(320))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None]
+
+
+class AuthSession(Base):
+    """A signed-in browser. The cookie holds the token; the table holds its hash."""
+
+    __tablename__ = "sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    expires_at: Mapped[datetime]
+
+
+class Article(Base):
+    """One narrated article. A URL is narrated once and shared by every user."""
+
+    __tablename__ = "articles"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, default=uuid.uuid4)
+    url: Mapped[str] = mapped_column(Text, unique=True)  # normalized submitted URL
+    status: Mapped[str] = mapped_column(String(16), default="queued")  # queued, running, ready, failed
+    submitted_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    offline: Mapped[bool] = mapped_column(default=False)  # narrated without AI
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=now)
+
+    # Filled in as the pipeline learns them.
+    final_url: Mapped[str | None] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text, default="")
+    author: Mapped[str] = mapped_column(Text, default="")
+    site_name: Mapped[str] = mapped_column(Text, default="")
+    published: Mapped[str] = mapped_column(String(32), default="")
+    blurb: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[list[Any]] = mapped_column(default=list)
+    duration_seconds: Mapped[float | None] = mapped_column(Float)
+    chapters: Mapped[list[Any]] = mapped_column(default=list)  # manifest.json's nested chapters
+    models: Mapped[list[Any]] = mapped_column(default=list)
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    audio_file: Mapped[str | None] = mapped_column(Text)  # relative to the article's work directory
+    audio_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    cover_file: Mapped[str | None] = mapped_column(Text)
+
+
+class Job(Base):
+    """A run of the pipeline for an article. The jobs table is the queue:
+    workers claim the oldest queued row with FOR UPDATE SKIP LOCKED."""
+
+    __tablename__ = "jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, default=uuid.uuid4)
+    article_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("articles.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)  # queued, running, done, failed
+    stage: Mapped[str | None] = mapped_column(String(16))
+    options: Mapped[dict[str, Any]] = mapped_column(default=dict)  # offline, max_chapters
+    log: Mapped[list[Any]] = mapped_column(default=list)  # [{"t": iso time, "msg": ...}]
+    error: Mapped[str | None] = mapped_column(Text)
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    worker: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    started_at: Mapped[datetime | None]
+    heartbeat_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+
+
+class ListeningProgress(Base):
+    __tablename__ = "listening_progress"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    article_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("articles.id", ondelete="CASCADE"), primary_key=True)
+    position_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    finished: Mapped[bool] = mapped_column(default=False)
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=now)
+
+
+@lru_cache
+def engine() -> Engine:
+    return create_engine(get_settings().database_url, pool_pre_ping=True)
+
+
+@lru_cache
+def _sessionmaker() -> sessionmaker[Session]:
+    return sessionmaker(engine(), expire_on_commit=False)
+
+
+@contextmanager
+def session() -> Iterator[Session]:
+    with _sessionmaker()() as s:
+        yield s
+
+
+def get_db() -> Iterator[Session]:
+    """FastAPI dependency."""
+    with _sessionmaker()() as s:
+        yield s
