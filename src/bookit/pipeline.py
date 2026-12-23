@@ -15,14 +15,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import httpx
 import numpy as np
 
 from . import ai_stages, chapters as chapters_mod, speech
 from .extract import extract
-from .fetch import fetch, get_public, normalize_url
-from .llm import Call, Ledger, Router, load_config
+from .fetch import FetchError, fetch, get_public, normalize_url
+from .llm import Call, Ledger, Router, load_config, resolve_model
 from .models import AdaptedChapter, Chapter, Extracted, ListingInfo, Triage
 from .package import build_m4a
+from .providers import DEFAULT_PROVIDER, ProviderError
 from .tts import SAMPLE_RATE, Voice, silence, write_wav
 
 STAGES = ["fetch", "extract", "chapters", "triage", "images", "adapt", "listing", "speech", "package"]
@@ -53,7 +55,8 @@ class Options:
     stop_after: str | None = None
     max_chapters: int | None = None
     estimate: bool = False  # print the expected AI cost after splitting, then stop
-    api_key: str | None = None  # Anthropic key for this run; None uses the environment
+    provider: str = DEFAULT_PROVIDER  # which AI provider runs the AI stages
+    api_key: str | None = None  # that provider's key for this run; None uses the environment
     work_dir: Path | None = None  # use this directory instead of work_root/<slug>
     log: Callable[[str], None] = field(default=lambda msg: print(msg, flush=True))
     on_stage: Callable[[str], None] = field(default=lambda stage: None)  # called as each stage starts
@@ -95,7 +98,7 @@ def run(opts: Options) -> Path:
     costs_path = work / "costs.json"
     if costs_path.exists():
         ledger.calls = [Call(**c) for c in json.loads(costs_path.read_text())["calls"]]
-    router = Router(config, ledger, api_key=opts.api_key)
+    router = Router(config, ledger, opts.provider, api_key=opts.api_key)
 
     def done(stage: str) -> bool:
         if opts.stop_after and STAGES.index(stage) >= STAGES.index(opts.stop_after):
@@ -137,7 +140,7 @@ def run(opts: Options) -> Path:
     chs = [Chapter.model_validate(c) for c in json.loads((work / "chapters.json").read_text())]
     _log(f"{len(chs)} chapters, {sum(c.stats.words for c in chs):,} words: {meta.title!r} by {meta.author or 'unknown'}")
     if opts.estimate:
-        print_estimate(chs, config)
+        print_estimate(chs, config, opts.provider)
         return work
     if done("chapters"):
         return work
@@ -174,7 +177,15 @@ def run(opts: Options) -> Path:
                 for i, b in enumerate(ch.blocks):
                     if b.kind == "image" and b.src and b.src.startswith("http") and b.src not in descriptions:
                         _log(f"describing image {b.src}")
-                        desc = ai_stages.describe_image(router, b, ai_stages.nearby_text(ch.blocks, i))
+                        try:
+                            desc = ai_stages.describe_image(router, b, ai_stages.nearby_text(ch.blocks, i))
+                        except (ProviderError, FetchError, httpx.HTTPError) as e:
+                            # Providers accept different image types. One they can't
+                            # use costs its description, not the whole article.
+                            if isinstance(e, ProviderError) and e.kind != "request":
+                                raise
+                            _log(f"skipping that image: {e}")
+                            continue
                         if desc:
                             descriptions[b.src] = desc
             ledger.save(costs_path)
@@ -307,13 +318,16 @@ def _tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def print_estimate(chs: list[Chapter], config: dict) -> None:
+def print_estimate(chs: list[Chapter], config: dict, provider: str = DEFAULT_PROVIDER) -> None:
     """Rough AI cost from text length, before any call is made.
 
     Assumes every chapter is narrated and routed by the code/table heuristic;
     triage can move chapters between the two routes or skip them.
     """
     prices = config.get("prices", {})
+
+    def model_for(stage: str) -> str:
+        return resolve_model(config, provider, config["stages"][stage]["model"])
 
     def usd(model: str, tin: int, tout: int) -> float:
         p = prices.get(model)
@@ -322,25 +336,25 @@ def print_estimate(chs: list[Chapter], config: dict) -> None:
     system = _tokens(ai_stages.ADAPT_SYSTEM) + 25 * len(chs)
     rows = []
     total = 0.0
-    tri = config["stages"]["triage"]["model"]
+    tri = model_for("triage")
     cost = usd(tri, _tokens(ai_stages.TRIAGE_SYSTEM) + 110 * len(chs), 40 * len(chs))
     rows.append(("triage", tri, cost))
     total += cost
     for ch in chs:
         route = "adapt_dense" if chapters_mod.heuristic_complexity(ch) == "dense" else "adapt_plain"
-        model = config["stages"][route]["model"]
+        model = model_for(route)
         tin = system + _tokens(chapters_mod.render(ch.blocks)) + 200
         tout = int(ch.stats.prose_words * 1.4) + 60 * ch.stats.code_blocks + 80 * ch.stats.tables
         cost = usd(model, tin, tout)
         rows.append((f"chapter {ch.index}: {ch.title[:40]}", model, cost))
         total += cost
-    lst = config["stages"]["listing"]["model"]
+    lst = model_for("listing")
     cost = usd(lst, 2500, 200)
     rows.append(("listing", lst, cost))
     total += cost
     for name, model, cost in rows:
-        print(f"  {name:<52} {model:<20} ${cost:.4f}")
-    print(f"  {'estimated total (before thinking tokens, without caching)':<73} ${total:.4f}")
+        print(f"  {name:<52} {model:<28} ${cost:.4f}")
+    print(f"  {'estimated total (before thinking tokens, without caching)':<81} ${total:.4f}")
 
 
 def _download_cover(image_url: str, work: Path, _log: Callable[[str], None] = print) -> Path | None:

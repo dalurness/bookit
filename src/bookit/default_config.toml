@@ -1,41 +1,63 @@
 # Bookit model routing. Copy this file and pass it with --config to change
-# which model does which job. A model name starting with "ollama/" runs on the
-# local Ollama server (see [ollama]) instead of the Claude API.
+# which model does which job.
+#
+# A stage's model is a tier, "light" or "strong", which [providers] turns into
+# a model of whichever AI provider the run uses. A stage can also name one model
+# outright, which then ties that stage to one provider, or "ollama/<name>" to
+# run on the local Ollama server (see [ollama]) whatever the provider.
 
 [budget]
 # The pipeline stops before any call that would start after this much has
 # been spent on one article.
 max_usd_per_article = 1.00
 
+[providers.anthropic]
+light = "claude-haiku-5-5"
+strong = "claude-sonnet-5-5"
+
+[providers.openai]
+light = "gpt-6-luna"
+strong = "gpt-6.2-sol"
+
+[providers.google]
+light = "gemini-3.5-flash-lite"
+strong = "gemini-helium"
+
+[providers.openrouter]
+# Any model OpenRouter lists works here, from any maker.
+light = "anthropic/claude-haiku-5.5"
+strong = "anthropic/claude-sonnet-5.5"
+
+# max_tokens includes the model's thinking.
 [stages.triage]
 # Reads the outline; decides which chapters to narrate and which are dense.
-model = "claude-haiku-5-5"
+model = "light"
 effort = "low"
 max_tokens = 4000
 
 [stages.describe_image]
-model = "claude-haiku-5-5"
+model = "light"
 effort = "low"
-max_tokens = 1000
+max_tokens = 4000
 
 [stages.adapt_plain]
 # Plain prose chapters: light edits only.
-model = "claude-haiku-5-5"
+model = "light"
 effort = "low"
 max_tokens = 16000
 # Re-run on this model if the result fails the length check.
-escalate_to = "claude-sonnet-5-5"
+escalate_to = "strong"
 
 [stages.adapt_dense]
 # Chapters with code, tables or several images.
-model = "claude-sonnet-5-5"
+model = "strong"
 effort = "low"
 max_tokens = 16000
-escalate_to = "claude-sonnet-5-5"
+escalate_to = "strong"
 
 [stages.listing]
 # Library blurb and tags.
-model = "claude-haiku-5-5"
+model = "light"
 effort = "low"
 max_tokens = 2000
 
@@ -47,7 +69,8 @@ min_length_ratio = 0.85
 [ollama]
 url = "http://localhost:11434"
 
-# USD per million tokens, from Anthropic's price list (checked 2026-11).
+# USD per million tokens, from each provider's price list (checked 2026-12-23).
+# OpenRouter reports what each call cost, so its prices only feed --estimate.
 # Haiku 5.5's rate applies to prompts up to 100K tokens.
 [prices."claude-haiku-5-5"]
 input = 0.10
@@ -66,3 +89,33 @@ input = 4.00
 output = 20.00
 cache_read = 0.20
 cache_write = 5.00
+
+[prices."gpt-6-luna"]
+input = 0.10
+output = 0.50
+cache_read = 0.01
+cache_write = 0.125
+
+[prices."gpt-6.2-sol"]
+input = 2.00
+output = 10.00
+cache_read = 0.10
+cache_write = 2.50
+
+[prices."gemini-3.5-flash-lite"]
+input = 0.30
+output = 2.50
+cache_read = 0.03
+
+[prices."gemini-helium"]
+input = 1.50
+output = 7.50
+cache_read = 0.075
+
+[prices."anthropic/claude-haiku-5.5"]
+input = 0.10
+output = 0.50
+
+[prices."anthropic/claude-sonnet-5.5"]
+input = 2.00
+output = 10.00

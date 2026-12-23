@@ -11,6 +11,7 @@ export type Job = {
   cost_usd: number;
   mine: boolean;
   offline: boolean;
+  provider: string | null;
   log: LogEntry[];
   created_at: string;
   finished_at: string | null;
@@ -36,11 +37,20 @@ export type Article = {
   finished: boolean;
 };
 export type ArticleDetail = Article & { chapters: Chapter[]; job: Job | null };
+export type Provider = {
+  id: string;
+  label: string;
+  keys_url: string;
+  placeholder: string;
+  note: string;
+  models: string[];
+  has_key: boolean;
+  key_hint: string | null;
+};
 export type Me = {
   email: string;
-  has_anthropic_key: boolean;
-  anthropic_key_hint: string | null;
-  anthropic_key_updated_at: string | null;
+  providers: Provider[];
+  default_provider: string | null;
   submitted_today: number;
   daily_limit: number;
 };
@@ -77,14 +87,15 @@ export const api = {
   requestLink: (email: string) => request<{ sent: boolean; dev_link?: string }>("POST", "/api/auth/request", { email }),
   logout: () => request<void>("POST", "/api/auth/logout"),
   me: () => request<Me>("GET", "/api/me"),
-  saveKey: (key: string) =>
-    request<{ saved: boolean; anthropic_key_hint: string; warning: string | null }>("PUT", "/api/me/anthropic-key", { key }),
-  deleteKey: () => request<void>("DELETE", "/api/me/anthropic-key"),
+  saveKey: (provider: string, key: string) =>
+    request<{ saved: boolean; key_hint: string; warning: string | null }>("PUT", `/api/me/keys/${provider}`, { key }),
+  deleteKey: (provider: string) => request<void>("DELETE", `/api/me/keys/${provider}`),
   articles: (q = "") => request<Article[]>("GET", `/api/articles${q ? `?q=${encodeURIComponent(q)}` : ""}`),
   article: (id: string) => request<ArticleDetail>("GET", `/api/articles/${id}`),
-  submit: (url: string, offline: boolean, max_chapters: number | null) =>
-    request<{ article: Article; existing: boolean }>("POST", "/api/articles", { url, offline, max_chapters }),
-  retry: (id: string, offline?: boolean) => request<Article>("POST", `/api/articles/${id}/retry`, { offline }),
+  submit: (url: string, offline: boolean, max_chapters: number | null, provider: string | null) =>
+    request<{ article: Article; existing: boolean }>("POST", "/api/articles", { url, offline, max_chapters, provider }),
+  retry: (id: string, how: { offline?: boolean; provider?: string } = {}) =>
+    request<Article>("POST", `/api/articles/${id}/retry`, how),
   remove: (id: string) => request<void>("DELETE", `/api/articles/${id}`),
   saveProgress: (id: string, position_seconds: number, finished = false) =>
     request<void>("PUT", `/api/articles/${id}/progress`, { position_seconds, finished }),
@@ -92,6 +103,18 @@ export const api = {
 
 export const audioUrl = (id: string) => `/api/articles/${id}/audio`;
 export const coverUrl = (id: string) => `/api/articles/${id}/cover`;
+
+/** "claude-sonnet-5-5" and "anthropic/claude-sonnet-5.5" both read "Claude Sonnet 5.5". */
+export function modelName(m: string): string {
+  return m
+    .replace(/^[^/]+\//, "")
+    .replace(/-(\d+)-(\d+)$/, "-$1.$2")
+    .replace(/^gpt-/, "GPT ")
+    .split(/[- ]/)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ")
+    .replace(/^GPT /, "GPT-");
+}
 
 export function formatDuration(seconds: number | null | undefined): string {
   if (!seconds && seconds !== 0) return "";
