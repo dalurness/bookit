@@ -31,6 +31,14 @@ REPLIES = {
                   "input_tokens_details": {"cached_tokens": 300, "cache_write_tokens": 100},
                   "output_tokens_details": {"reasoning_tokens": 20}},
     },
+    "xai": {  # no cache_write_tokens; reports its charge in ten-billionths of a dollar
+        "id": "r", "object": "response", "created_at": 0, "model": "grok-x", "status": "completed",
+        "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+        "output": [{"type": "message", "id": "o", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": ANSWER, "annotations": []}]}],
+        "usage": {"input_tokens": 1000, "output_tokens": 50, "total_tokens": 1050, "cost_in_usd_ticks": 123_000_000,
+                  "input_tokens_details": {"cached_tokens": 300}, "output_tokens_details": {"reasoning_tokens": 20}},
+    },
     "openrouter": {
         "id": "c", "object": "chat.completion", "created": 0, "model": "anthropic/x",
         "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": ANSWER}}],
@@ -76,6 +84,7 @@ def server(monkeypatch):
     monkeypatch.setenv("OPENAI_BASE_URL", url)
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", url)
     monkeypatch.setattr(providers.OpenRouterAdapter, "base_url", url)
+    monkeypatch.setattr(providers.GrokAdapter, "base_url", url)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     yield srv
@@ -92,11 +101,11 @@ def test_answer_and_token_counts(server, provider):
     server.reply = (200, REPLIES[provider])
     reply = ask(provider, schema=SCHEMA, cache_system=True, max_tokens=500)
     assert reply.text == ANSWER
-    # 1,000 tokens in, 300 of them cached; Gemini doesn't report cache writes.
-    written = 0 if provider == "google" else 100
+    # 1,000 tokens in, 300 of them cached; Gemini and Grok don't report cache writes.
+    written = 0 if provider in ("google", "xai") else 100
     assert (reply.input_tokens, reply.cache_read_tokens, reply.cache_write_tokens) == (700 - written, 300, written)
     assert reply.output_tokens == 50  # thinking included
-    assert reply.usd == (0.0123 if provider == "openrouter" else None)
+    assert reply.usd == (0.0123 if provider in ("openrouter", "xai") else None)
     path, headers, body = server.seen[0]
     assert "test-key-123" in str(headers) and "test-key-123" not in path + json.dumps(body)
     assert body["model"] == "some-model"
@@ -137,11 +146,32 @@ def test_openrouter_request(server):
     assert body["messages"][1]["content"][1]["image_url"]["url"] == "https://example.com/a.png"
 
 
-def test_openrouter_never_uses_the_openai_key(monkeypatch):
+@pytest.mark.parametrize("provider,variable", [("openrouter", "OPENROUTER_API_KEY"), ("xai", "XAI_API_KEY")])
+def test_others_never_use_the_openai_key(monkeypatch, provider, variable):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    with pytest.raises(ValueError):
-        providers.connect("openrouter")
+    monkeypatch.delenv(variable, raising=False)
+    with pytest.raises(ValueError, match=variable):
+        providers.connect(provider)
+
+
+def test_grok_request_and_key_check(server):
+    server.reply = (200, REPLIES["xai"])
+    ask("xai", image_url="https://example.com/a.png")
+    path, _, body = server.seen[0]
+    assert path == "/responses" and body["store"] is False and "instructions" not in body
+    assert body["input"][0] == {"role": "system", "content": "Rules\n\nOutline"}
+
+    grok = providers.connect("xai", "test-key-123", timeout=5, retries=0)
+    server.reply = (400, {"code": "invalid-argument", "error": "Incorrect API key provided."})  # as the real API answers
+    for call in (grok.verify, lambda: ask("xai")):
+        with pytest.raises(ProviderError) as e:
+            call()
+        assert e.value.kind == "auth"
+    server.reply = (200, {"api_key_blocked": False, "api_key_disabled": False})
+    grok.verify()
+    server.reply = (200, {"api_key_blocked": False, "api_key_disabled": True})
+    with pytest.raises(ProviderError):
+        grok.verify()
 
 
 @pytest.mark.parametrize("provider", list(providers.PROVIDERS))
@@ -176,6 +206,7 @@ def test_unreachable(server, provider):
 @pytest.mark.parametrize("provider,change", [
     ("anthropic", {"stop_reason": "max_tokens"}),
     ("openai", {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}),
+    ("xai", {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}),
     ("openrouter", {"choices": [{**REPLIES["openrouter"]["choices"][0], "finish_reason": "length"}]}),
     ("google", {"status": "incomplete"}),
 ])
@@ -226,5 +257,6 @@ def test_custom_config_keeps_the_default_providers(tmp_path):
 def test_provider_of_key():
     assert providers.provider_of_key("sk-ant-api03-x") == "anthropic"
     assert providers.provider_of_key("sk-or-v1-x") == "openrouter"
+    assert providers.provider_of_key("xai-x") == "xai"
     assert providers.provider_of_key("AIzaX") == "google"
     assert providers.provider_of_key("sk-proj-x") is None

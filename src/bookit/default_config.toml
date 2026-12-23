@@ -23,6 +23,10 @@ strong = "gpt-6.2-sol"
 light = "gemini-3.5-flash-lite"
 strong = "gemini-helium"
 
+[providers.xai]
+light = "grok-4.3"
+strong = "grok-4.7"
+
 [providers.openrouter]
 # Any model OpenRouter lists works here, from any maker.
 light = "anthropic/claude-haiku-5.5"
@@ -70,7 +74,7 @@ min_length_ratio = 0.85
 url = "http://localhost:11434"
 
 # USD per million tokens, from each provider's price list (checked 2026-12-23).
-# OpenRouter reports what each call cost, so its prices only feed --estimate.
+# OpenRouter and xAI report what each call cost, so their prices only feed --estimate.
 # Haiku 5.5's rate applies to prompts up to 100K tokens.
 [prices."claude-haiku-5-5"]
 input = 0.10
@@ -111,6 +115,16 @@ cache_read = 0.03
 input = 1.50
 output = 7.50
 cache_read = 0.075
+
+[prices."grok-4.3"]
+input = 1.25
+output = 2.50
+cache_read = 0.20
+
+[prices."grok-4.7"]
+input = 2.00
+output = 6.00
+cache_read = 0.50
 
 [prices."anthropic/claude-haiku-5.5"]
 input = 0.10

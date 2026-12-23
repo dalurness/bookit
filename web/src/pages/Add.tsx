@@ -58,7 +58,7 @@ export function AddPage() {
             {provider && ` Uses your ${provider.label} key (${provider.models.map(modelName).join(" and ")}).`}
             {me.data && !hasKey && (
               <span className="mt-1 block text-amber-400">
-                <Link to="/settings" className="underline">Add an API key</Link> from Anthropic, OpenAI, Google Gemini or OpenRouter to use this.
+                <Link to="/settings" className="underline">Add an API key</Link> from Anthropic, OpenAI, Google Gemini, xAI or OpenRouter to use this.
               </span>
             )}
           </Choice>

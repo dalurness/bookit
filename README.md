@@ -21,8 +21,8 @@ Then open <http://localhost:8080>:
 
 1. Enter any email. There is no mail server locally, so the page shows a
    **Sign in** button instead of sending a link.
-2. Open **Settings** and paste an API key from Anthropic, OpenAI, Google Gemini
-   or OpenRouter. It is checked with that provider, then stored encrypted; only
+2. Open **Settings** and paste an API key from Anthropic, OpenAI, Google Gemini,
+   xAI (Grok) or OpenRouter. It is checked with that provider, then stored encrypted; only
    its last four characters are shown. Save several to choose per article.
 3. **+ Add** a link. Tick *Quick test* to narrate only the first chapters while
    trying things out, or pick *Read as is, without AI* for a free run.
@@ -79,7 +79,7 @@ Useful flags:
 | `--max-chapters N` | Narrate only the first N chapters, for quick listening tests |
 | `--redo STAGE` | Throw away one stage's saved output (and everything after it) and re-run, e.g. `--redo adapt` after changing a prompt |
 | `--stop-after STAGE` | Stop early, e.g. `--stop-after adapt` to read the script before spending time on audio |
-| `--provider openai` | Which AI provider rewrites the article: `anthropic` (default), `openai`, `google` or `openrouter` |
+| `--provider openai` | Which AI provider rewrites the article: `anthropic` (default), `openai`, `google`, `xai` or `openrouter` |
 | `--voice af_heart` / `--speed 1.1` | Kokoro voice and speed |
 | `--tts http --tts-url http://kokoro:8880` | Use a Kokoro-FastAPI server (or any OpenAI-compatible `/v1/audio/speech`) instead of local CPU |
 | `--config my.toml` | Change which model does which job |
@@ -108,6 +108,7 @@ Each AI provider has a light and a strong model:
 | Anthropic (default) | `claude-haiku-5-5` | `claude-sonnet-5-5` | `ANTHROPIC_API_KEY` |
 | OpenAI | `gpt-6-luna` | `gpt-6.2-sol` | `OPENAI_API_KEY` |
 | Google Gemini | `gemini-3.5-flash-lite` | `gemini-helium` | `GEMINI_API_KEY` |
+| xAI Grok | `grok-4.3` | `grok-4.7` | `XAI_API_KEY` |
 | OpenRouter | `anthropic/claude-haiku-5.5` | `anthropic/claude-sonnet-5.5` | `OPENROUTER_API_KEY` |
 
 OpenRouter can run models from any maker: change its two lines in the config.

@@ -111,6 +111,7 @@ PROVIDERS: dict[str, Provider] = {
             "google", "Google Gemini", "https://aistudio.google.com/apikey", "AIza…", ("AIza",),
             note="On Google's free tier, Google may use what you send to improve its products.",
         ),
+        Provider("xai", "xAI Grok", "https://console.x.ai/team/default/api-keys", "xai-…", ("xai-",)),
         Provider("openrouter", "OpenRouter", "https://openrouter.ai/settings/keys", "sk-or-…", ("sk-or-",)),
     )
 }
@@ -131,6 +132,8 @@ def connect(provider: str, api_key: str | None = None, timeout: float = TIMEOUT,
             return OpenAIAdapter(api_key, timeout, retries)
         case "google":
             return GoogleAdapter(api_key, timeout, retries)
+        case "xai":
+            return GrokAdapter(api_key, timeout, retries)
         case "openrouter":
             return OpenRouterAdapter(api_key, timeout, retries)
     raise ValueError(f"unknown AI provider: {provider}")
@@ -216,10 +219,16 @@ class AnthropicAdapter:
 class OpenAIAdapter:
     label = PROVIDERS["openai"].label
     base_url: str | None = None
+    key_variable = "OPENAI_API_KEY"
 
     def __init__(self, api_key: str | None, timeout: float, retries: int):
         import openai
 
+        # Read the variable here rather than in the SDK, which would send
+        # OPENAI_API_KEY to the other services that share this adapter.
+        api_key = api_key or os.environ.get(self.key_variable)
+        if not api_key:
+            raise ValueError(f"set {self.key_variable} to use {self.label}")
         self.sdk = openai
         self.client = openai.OpenAI(api_key=api_key, base_url=self.base_url, timeout=timeout, max_retries=retries)
 
@@ -234,6 +243,12 @@ class OpenAIAdapter:
         except (self.sdk.APIStatusError, self.sdk.APIConnectionError) as e:
             raise self._error(e) from e
 
+    def _system(self, text: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"instructions": text, "input": messages}
+
+    def _charged(self, usage: Any) -> float | None:
+        return None  # OpenAI doesn't say
+
     def complete(self, req: Request) -> Reply:
         content: list[dict[str, Any]] = [{"type": "input_text", "text": req.text}]
         if req.image_url:
@@ -246,8 +261,7 @@ class OpenAIAdapter:
         try:
             resp = self.client.responses.create(
                 model=req.model,
-                instructions="\n\n".join(req.system),
-                input=[{"role": "user", "content": content}],
+                **self._system("\n\n".join(req.system), [{"role": "user", "content": content}]),
                 reasoning={"effort": req.effort},
                 max_output_tokens=req.max_tokens,
                 store=False,
@@ -266,7 +280,8 @@ class OpenAIAdapter:
             if item.type == "message" and any(c.type == "refusal" for c in item.content):
                 raise ModelRefused(f"{req.model} declined the {req.name} request")
         u = resp.usage
-        read, written = u.input_tokens_details.cached_tokens or 0, u.input_tokens_details.cache_write_tokens or 0
+        details = u.input_tokens_details
+        read, written = details.cached_tokens or 0, getattr(details, "cache_write_tokens", None) or 0
         return Reply(
             text=_finished(req, resp.output_text),
             model=resp.model or req.model,
@@ -274,7 +289,37 @@ class OpenAIAdapter:
             output_tokens=u.output_tokens,
             cache_read_tokens=read,
             cache_write_tokens=written,
+            usd=self._charged(u),
         )
+
+
+# --- xAI Grok (its own Responses API, reached with OpenAI's SDK as its docs do) ----
+
+
+class GrokAdapter(OpenAIAdapter):
+    label = PROVIDERS["xai"].label
+    base_url = "https://api.grok.com/v1"
+    key_variable = "XAI_API_KEY"
+
+    def _error(self, e: Exception) -> ProviderError:
+        if isinstance(e, self.sdk.APIStatusError) and "Incorrect API key" in str(e.body or e.message):
+            return ProviderError(self.label, "auth", e.status_code)  # xAI answers 400, not 401
+        return super()._error(e)
+
+    def verify(self) -> None:
+        try:
+            info = self.client.get("/api-key", cast_to=object)
+        except (self.sdk.APIStatusError, self.sdk.APIConnectionError) as e:
+            raise self._error(e) from e
+        if isinstance(info, dict) and (info.get("api_key_blocked") or info.get("api_key_disabled")):
+            raise ProviderError(self.label, "auth")
+
+    def _system(self, text: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"input": [{"role": "system", "content": text}, *messages]}
+
+    def _charged(self, usage: Any) -> float | None:
+        ticks = getattr(usage, "cost_in_usd_ticks", None)
+        return None if ticks is None else ticks / 10_000_000_000
 
 
 # --- OpenRouter (Chat Completions) ------------------------------------------------
@@ -283,13 +328,7 @@ class OpenAIAdapter:
 class OpenRouterAdapter(OpenAIAdapter):
     label = PROVIDERS["openrouter"].label
     base_url = "https://openrouter.ai/api/v1"
-
-    def __init__(self, api_key: str | None, timeout: float, retries: int):
-        # Never fall back to OPENAI_API_KEY: that would send it to OpenRouter.
-        key = api_key or os.environ.get("OPENROUTER_API_KEY")
-        if not key:
-            raise ValueError("set OPENROUTER_API_KEY to use OpenRouter")
-        super().__init__(key, timeout, retries)
+    key_variable = "OPENROUTER_API_KEY"
 
     def verify(self) -> None:
         # OpenRouter's model list is public, so ask about the key itself.
