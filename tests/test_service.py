@@ -212,9 +212,9 @@ def test_offline_article_end_to_end(clean, monkeypatch):
     art = a.post("/api/articles", json={"url": ARTICLE_URL + "?utm_source=x", "offline": True}).json()["article"]
     assert art["status"] == "queued" and art["mine"]
 
-    # Others don't see it until it's done; a second submission finds the same article.
+    # Others don't see it listed until it's done; a second submission finds the same article.
     assert b.get("/api/articles").json() == []
-    assert b.get(f"/api/articles/{art['id']}").status_code == 404
+    assert b.get(f"/api/articles/{art['id']}").json()["job"]["log"] == []
     again = b.post("/api/articles", json={"url": ARTICLE_URL, "offline": True}).json()
     assert again["existing"] and again["article"]["id"] == art["id"]
     # Having asked for it too, they can follow it while it runs.
@@ -230,7 +230,7 @@ def test_offline_article_end_to_end(clean, monkeypatch):
     assert detail["title"] == "Pods Explained" and detail["author"] == "Jane Writer"
     assert detail["duration_seconds"] > 1 and detail["chapters"]
     assert detail["job"]["status"] == "done" and not detail["job"]["mine"]
-    assert any(e["msg"] == "stage: package" for e in detail["job"]["log"])
+    assert any(e["msg"] == "stage: package" for e in a.get(f"/api/articles/{art['id']}").json()["job"]["log"])
     assert [x["id"] for x in b.get("/api/articles").json()] == [art["id"]]
 
     r = b.get(f"/api/articles/{art['id']}/audio", headers={"Range": "bytes=0-99"})

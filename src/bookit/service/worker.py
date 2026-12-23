@@ -25,11 +25,13 @@ from pathlib import Path
 
 from sqlalchemy import select, update
 
-from ..pipeline import NotAnArticle, Options, run
+from ..llm import BudgetExceeded, load_config
+from ..pipeline import Cancelled, NotAnArticle, Options, run
 from ..providers import DEFAULT_PROVIDER, PROVIDERS, ProviderError
 from ..tts import HttpSpeech, Voice
 from . import crypto
 from .db import Article, Job, ProviderKey, now, session
+from .scans import adapted_chapters, read_facts, record_facts
 from .settings import get_settings
 
 log = logging.getLogger("bookit.worker")
@@ -67,7 +69,10 @@ def requeue_stale() -> int:
             .with_for_update(skip_locked=True)
         ).all()
         for job in stale:
-            if job.attempts >= MAX_ATTEMPTS:
+            if job.cancel_requested:
+                job.status, job.finished_at = "stopped", now()
+                db.execute(update(Article).where(Article.id == job.article_id).values(status="stopped"))
+            elif job.attempts >= MAX_ATTEMPTS:
                 job.status, job.error, job.finished_at = "failed", "The worker stopped during this job too many times.", now()
                 db.execute(update(Article).where(Article.id == job.article_id).values(status="failed"))
             else:
@@ -83,6 +88,8 @@ class JobReporter:
     def __init__(self, job_id: uuid.UUID, work: Path):
         self.job_id = job_id
         self.work = work
+        self._stage = ""
+        self._checked = 0.0
 
     def _append(self, msg: str, stage: str | None = None) -> None:
         entry = {"t": now().isoformat(timespec="seconds"), "msg": msg}
@@ -94,6 +101,7 @@ class JobReporter:
             job.heartbeat_at = now()
             if stage:
                 job.stage = stage
+                job.progress = {}
             db.commit()
         log.info("job %s: %s", self.job_id, msg)
 
@@ -101,16 +109,42 @@ class JobReporter:
         self._append(msg)
 
     def stage(self, name: str) -> None:
+        self._stage = name
         if name == "triage":
-            self._check_length()
+            self._record_facts()
         self._append(f"stage: {name}", stage=name)
 
-    def _check_length(self) -> None:
+    def progress(self, done: int, total: int, usd: float) -> None:
+        with session() as db:
+            job = db.get(Job, self.job_id)
+            if job is None:
+                return
+            job.progress = {"done": done, "total": total}
+            job.cost_usd = usd
+            job.heartbeat_at = now()
+            if self._stage == "adapt":
+                db.execute(update(Article).where(Article.id == job.article_id).values(chapters_done=done, chapters_total=total))
+            db.commit()
+
+    def check(self) -> None:
+        """Stop if the user asked to. Looks at most once a second."""
+        if time.monotonic() - self._checked < 1.0:
+            return
+        self._checked = time.monotonic()
+        with session() as db:
+            if db.scalar(select(Job.cancel_requested).where(Job.id == self.job_id)) is not False:
+                raise Cancelled  # asked to stop, or the article was deleted
+
+    def _record_facts(self) -> None:
+        """The page has been read: keep its details, so unfinished work can be told apart."""
+        facts = read_facts(self.work)
+        with session() as db:
+            a = db.get(Article, db.get(Job, self.job_id).article_id)
+            record_facts(a, facts)
+            db.commit()
         limit = get_settings().max_words
-        chapters = json.loads((self.work / "chapters.json").read_text())
-        words = sum(c["stats"]["words"] for c in chapters)
-        if words > limit:
-            raise JobFailed(f"This article has {words:,} words; the limit is {limit:,}.")
+        if facts.words > limit:
+            raise JobFailed(f"This article has {facts.words:,} words; the limit is {limit:,}.")
 
     def beat(self) -> None:
         with session() as db:
@@ -166,6 +200,7 @@ def process(job_id: uuid.UUID, voice: Voice | None = None) -> None:
         max_chapters = job.options.get("max_chapters")
         url, article_id = article.url, article.id
         provider = job.options.get("provider") or DEFAULT_PROVIDER
+        max_usd = job.options.get("max_usd") or load_config(s.config_path)["budget"]["max_usd_per_article"]
         api_key = None
         if not offline:
             saved = db.get(ProviderKey, (job.user_id, provider)) if job.user_id else None
@@ -191,9 +226,17 @@ def process(job_id: uuid.UUID, voice: Voice | None = None) -> None:
                 api_key=api_key,
                 log=reporter.log,
                 on_stage=reporter.stage,
+                on_progress=reporter.progress,
+                check=reporter.check,
+                run_id=str(job_id),
+                max_usd=max_usd,
             ))
         _register(article_id, work, Path(out))
         _finish(job_id, "done", None, work)
+    except Cancelled:
+        _finish(job_id, "stopped", None, work)
+    except BudgetExceeded:
+        _finish(job_id, "stopped", f"Stopped at the ${max_usd:.2f} spending limit. The work so far is kept.", work)
     except (NotAnArticle, JobFailed) as e:
         _finish(job_id, "failed", str(e), work)
     except Exception as e:  # noqa: BLE001 - every failure is reported on the job
@@ -209,21 +252,30 @@ def _describe(e: Exception) -> str:
     return f"{type(e).__name__}: {e}"
 
 
-def _cost(work: Path | None) -> float:
-    if work and (work / "costs.json").exists():
-        return float(json.loads((work / "costs.json").read_text()).get("total_usd", 0.0))
-    return 0.0
+def _account(job: Job, article: Article, work: Path) -> None:
+    """Record what the job itself did, and where that leaves the article."""
+    run_id = str(job.id)
+    if (work / "costs.json").exists():
+        calls = json.loads((work / "costs.json").read_text())["calls"]
+        job.cost_usd = sum(c["usd"] for c in calls if c.get("by") == run_id)
+        article.cost_usd = sum(c["usd"] for c in calls)
+    chapters = adapted_chapters(work)
+    job.chapters_written = sum(c.get("by") == run_id for c in chapters)
+    article.chapters_done = len(chapters)
 
 
 def _finish(job_id: uuid.UUID, status: str, error: str | None, work: Path | None = None) -> None:
     with session() as db:
         job = db.get(Job, job_id)
+        if job is None:  # deleted while it ran
+            return
+        article = db.get(Article, job.article_id)
         job.status, job.error, job.finished_at = status, error, now()
-        job.cost_usd = _cost(work)
-        if error:
-            job.log = [*job.log, {"t": now().isoformat(timespec="seconds"), "msg": f"failed: {error}"}][-200:]
-        if status == "failed":
-            db.execute(update(Article).where(Article.id == job.article_id).values(status="failed"))
+        if work:
+            _account(job, article, work)
+        if status != "done":
+            job.log = [*job.log, {"t": now().isoformat(timespec="seconds"), "msg": f"{status}: {error}" if error else status}][-200:]
+            article.status = status
         db.commit()
 
 
@@ -240,7 +292,9 @@ def _register(article_id: uuid.UUID, work: Path, audio: Path) -> None:
         a.blurb, a.tags = listing["blurb"], listing["tags"]
         a.duration_seconds = manifest["duration_seconds"]
         a.chapters = manifest["chapters"]
-        a.models = manifest["models"]
+        # Part of it may have been read without AI after the rest was rewritten.
+        a.models = [m for m in manifest["models"] if m != "offline"]
+        a.offline = not a.models
         a.cost_usd = manifest["cost_usd"]
         a.audio_file = audio.name
         a.audio_bytes = audio.stat().st_size
