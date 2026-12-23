@@ -34,6 +34,7 @@ export type Article = {
   created_at: string;
   position_seconds: number;
   finished: boolean;
+  listeners: number; // filled in by the list only
 };
 export type ArticleDetail = Article & { chapters: Chapter[]; job: Job | null };
 export type Me = {
@@ -81,6 +82,7 @@ export const api = {
     request<{ saved: boolean; anthropic_key_hint: string; warning: string | null }>("PUT", "/api/me/anthropic-key", { key }),
   deleteKey: () => request<void>("DELETE", "/api/me/anthropic-key"),
   articles: (q = "") => request<Article[]>("GET", `/api/articles${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  popular: (limit: number) => request<Article[]>("GET", `/api/articles?sort=popular&limit=${limit}`),
   article: (id: string) => request<ArticleDetail>("GET", `/api/articles/${id}`),
   submit: (url: string, offline: boolean, max_chapters: number | null) =>
     request<{ article: Article; existing: boolean }>("POST", "/api/articles", { url, offline, max_chapters }),

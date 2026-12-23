@@ -12,13 +12,14 @@ import shutil
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Response
+from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Query, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import Text, and_, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONPATH
 from sqlalchemy.orm import Session
 
 from ..fetch import FetchError, normalize_url
@@ -146,7 +147,7 @@ def _job_out(job: Job | None, user: User) -> dict[str, Any] | None:
     }
 
 
-def _article_out(a: Article, user: User, progress: ListeningProgress | None = None) -> dict[str, Any]:
+def _article_out(a: Article, user: User, progress: ListeningProgress | None = None, listeners: int = 0) -> dict[str, Any]:
     return {
         "id": str(a.id),
         "url": a.final_url or a.url,
@@ -166,21 +167,62 @@ def _article_out(a: Article, user: User, progress: ListeningProgress | None = No
         "created_at": a.created_at,
         "position_seconds": progress.position_seconds if progress else 0,
         "finished": progress.finished if progress else False,
+        "listeners": listeners,
     }
 
 
+# Pressing play saves a position straight away, so a listener only counts
+# towards popularity after this long (or after finishing a shorter article).
+LISTENED_SECONDS = 30
+
+
+def _listener_counts():
+    """How many different people have listened to each article."""
+    p = ListeningProgress
+    return (
+        select(p.article_id, func.count().label("listeners"))
+        .where(or_(p.position_seconds >= LISTENED_SECONDS, p.finished))
+        .group_by(p.article_id)
+        .subquery()
+    )
+
+
 @app.get("/api/articles")
-def list_articles(user: Me, db: DB, q: str = "") -> list[dict[str, Any]]:
-    """Ready articles, plus the signed-in user's own that are still in progress or failed."""
-    stmt = select(Article).where(or_(Article.status == "ready", Article.submitted_by == user.id))
-    if q.strip():
-        like = f"%{q.strip()}%"
-        stmt = stmt.where(or_(Article.title.ilike(like), Article.author.ilike(like),
-                              Article.site_name.ilike(like), Article.blurb.ilike(like)))
-    articles = db.scalars(stmt.order_by(Article.created_at.desc()).limit(500)).all()
+def list_articles(
+    user: Me,
+    db: DB,
+    q: Annotated[str, Query(max_length=200)] = "",
+    sort: Literal["recent", "popular"] = "recent",
+    limit: Annotated[int, Query(ge=1, le=500)] = 500,
+) -> list[dict[str, Any]]:
+    """Ready articles, plus the signed-in user's own that are still in progress or failed.
+
+    Every word of `q` has to appear somewhere in the article's details; title
+    matches come first. `sort=popular` lists only articles someone has listened to.
+    """
+    counts = _listener_counts()
+    listeners = func.coalesce(counts.c.listeners, 0)
+    stmt = (
+        select(Article, listeners)
+        .outerjoin(counts, counts.c.article_id == Article.id)
+        .where(or_(Article.status == "ready", Article.submitted_by == user.id))
+    )
+    words = q.split()
+    if words:
+        fields = [
+            Article.title, Article.author, Article.site_name, Article.blurb, Article.url,
+            cast(Article.tags, Text),
+            # Chapter and sub-heading titles, without the JSON around them.
+            cast(func.jsonb_path_query_array(Article.chapters, cast("$.**.title", JSONPATH)), Text),
+        ]
+        stmt = stmt.where(*(or_(*(f.icontains(w, autoescape=True) for f in fields)) for w in words))
+        stmt = stmt.order_by(and_(*(Article.title.icontains(w, autoescape=True) for w in words)).desc())
+    if sort == "popular":
+        stmt = stmt.where(Article.status == "ready", listeners > 0).order_by(listeners.desc())
+    rows = db.execute(stmt.order_by(Article.created_at.desc()).limit(limit)).all()
     progress = {p.article_id: p for p in db.scalars(
         select(ListeningProgress).where(ListeningProgress.user_id == user.id))}
-    return [_article_out(a, user, progress.get(a.id)) for a in articles]
+    return [_article_out(a, user, progress.get(a.id), n) for a, n in rows]
 
 
 class SubmitBody(BaseModel):

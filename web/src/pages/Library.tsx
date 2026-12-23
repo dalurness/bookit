@@ -7,11 +7,12 @@ import { Cover } from "../Cover";
 export function LibraryPage() {
   const [q, setQ] = useState("");
   const articles = useQuery({
-    queryKey: ["articles", q],
+    queryKey: ["articles", "search", q],
     queryFn: () => api.articles(q),
     refetchInterval: (query) =>
       query.state.data?.some((a) => a.status === "queued" || a.status === "running") ? 3000 : false,
   });
+  const popular = useQuery({ queryKey: ["articles", "popular"], queryFn: () => api.popular(5) });
   const all = articles.data ?? [];
   const pending = all.filter((a) => a.status !== "ready");
   const ready = all.filter((a) => a.status === "ready");
@@ -21,9 +22,10 @@ export function LibraryPage() {
     <div className="space-y-8">
       <input
         type="search"
+        maxLength={200}
         value={q}
         onChange={(e) => setQ(e.target.value)}
-        placeholder="Search titles, authors, sites"
+        placeholder="Search titles, topics, authors, sites"
         className="w-full rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm outline-none focus:border-amber-500"
       />
       {articles.error && <p className="text-red-400">{articles.error.message}</p>}
@@ -52,8 +54,15 @@ export function LibraryPage() {
         </section>
       )}
 
+      {!!popular.data?.length && !q && (
+        <section>
+          <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-400">Popular</h2>
+          <Grid articles={popular.data} showListeners />
+        </section>
+      )}
+
       <section>
-        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-400">{q ? "Results" : "Library"}</h2>
+        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-400">{q ? "Results" : "Recently added"}</h2>
         {articles.isPending ? (
           <p className="text-stone-500">Loading…</p>
         ) : ready.length === 0 ? (
@@ -73,7 +82,7 @@ export function LibraryPage() {
   );
 }
 
-function Grid({ articles }: { articles: Article[] }) {
+function Grid({ articles, showListeners = false }: { articles: Article[]; showListeners?: boolean }) {
   return (
     <ul className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
       {articles.map((a) => (
@@ -89,6 +98,11 @@ function Grid({ articles }: { articles: Article[] }) {
             <p className="mt-0.5 truncate text-xs text-stone-400">
               {[a.author || a.site_name, formatDuration(a.duration_seconds)].filter(Boolean).join(" · ")}
             </p>
+            {showListeners && (
+              <p className="mt-0.5 text-xs text-stone-400">
+                {a.listeners} {a.listeners === 1 ? "listener" : "listeners"}
+              </p>
+            )}
           </Link>
         </li>
       ))}

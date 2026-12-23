@@ -123,6 +123,10 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   the first unfinished stage instead of paying for earlier ones again.
 - **Sharing**: a URL is narrated once and shared by everyone; adding a link
   that already exists opens the existing audiobook.
+- **Discovery**: the library page shows the most listened-to and the most
+  recently added articles. Popularity is the number of different people who
+  listened for at least 30 seconds. Search covers titles, topics, authors,
+  sites, blurbs and chapter names.
 - **Limits**: `BOOKIT_DAILY_LIMIT` articles per user per day (20) and
   `BOOKIT_MAX_WORDS` words per article (30,000), on top of the per-article
   dollar budget in the model config.

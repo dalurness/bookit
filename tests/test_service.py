@@ -188,6 +188,61 @@ def test_offline_article_end_to_end(clean, monkeypatch):
     assert b.get("/api/articles").json() == []
 
 
+def test_search_and_popular(clean):
+    from datetime import timedelta
+
+    from bookit.service import db
+    from bookit.service.db import Article
+
+    clients = [sign_in(f"{n}@example.com") for n in "abc"]
+    a, b, c = clients
+    with db.session() as s:
+        def add(slug, days_ago, status="ready", **kw):
+            art = Article(url=f"https://example.com/{slug}", status=status,
+                          created_at=db.now() - timedelta(days=days_ago), **kw)
+            s.add(art)
+            s.flush()
+            return str(art.id)
+
+        pods = add("pods", 3, title="Pods Explained", tags=["kubernetes"],
+                   chapters=[{"title": "Scheduling", "start": 0, "end": 9,
+                              "sections": [{"title": "Node affinity", "start": 4}]}])
+        bread = add("bread", 2, title="Baking 100% rye", author="Jane Writer")
+        k8s = add("k8s", 1, title="Kubernetes history", blurb="Where pods came from")
+        add("hidden", 0, status="failed", title="Kubernetes, unfinished")
+        s.commit()
+
+    def ids(**params):
+        r = c.get("/api/articles", params=params)
+        assert r.status_code == 200
+        return [x["id"] for x in r.json()]
+
+    assert ids() == [k8s, bread, pods]
+    assert ids(sort="popular") == []
+
+    # Tags, chapter and sub-heading titles are searched, and title matches lead.
+    assert ids(q="kubernetes") == [k8s, pods]
+    assert ids(q="pods") == [pods, k8s]
+    assert ids(q="AFFINITY scheduling") == [pods]
+    assert ids(q="jane rye") == [bread]
+    assert ids(q="jane kubernetes") == []
+    assert ids(q="sections") == []  # a JSON key, not content
+    assert ids(q="100%") == [bread] and ids(q="_") == []
+
+    def listen(client, article, seconds, finished=False):
+        body = {"position_seconds": seconds, "finished": finished}
+        assert client.put(f"/api/articles/{article}/progress", json=body).status_code == 204
+
+    listen(a, pods, 40)
+    listen(b, pods, 5, finished=True)
+    listen(a, bread, 300)
+    listen(a, bread, 600)  # the same person counts once
+    listen(b, k8s, 2)  # pressed play and left
+    popular = c.get("/api/articles", params={"sort": "popular"}).json()
+    assert [(x["id"], x["listeners"]) for x in popular] == [(pods, 2), (bread, 1)]
+    assert ids(sort="popular", limit=1) == [pods]
+
+
 def test_worker_uses_the_submitters_key(clean, monkeypatch):
     from bookit import llm, pipeline
     from bookit.service import api, worker
