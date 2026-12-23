@@ -36,13 +36,23 @@ is much faster:
 docker compose -f compose.yaml -f compose.gpu.yaml up --build
 ```
 
+RTX 50-series (Blackwell) cards need a voice image built for CUDA 12.8, which
+`compose.blackwell.yaml` builds from Kokoro-FastAPI's source (slow the first
+time):
+
+```sh
+docker compose -f compose.yaml -f compose.blackwell.yaml up --build
+```
+
 What runs: Postgres, the Kokoro-FastAPI voice server, the API (which also
 serves the app) and one worker. Audio, work files and the encryption key live
 in the `data` volume; `docker compose down -v` wipes everything.
 
-To use it from a phone on the same network, set `BOOKIT_PUBLIC_URL` to the
-PC's address (for example `BOOKIT_PUBLIC_URL=http://192.168.1.20:8080 docker
-compose up`) so sign-in links point there. Installing it as an app needs HTTPS,
+The app listens on this machine only (127.0.0.1:8080). Local sign-in shows the
+link on the page instead of emailing it, so anyone who can reach the port can
+sign in as anyone. To use it from a phone on a network you trust, open the port
+and point sign-in links at the PC:
+`BOOKIT_PORT=8080 BOOKIT_PUBLIC_URL=http://192.168.1.20:8080 docker compose up`. Installing it as an app needs HTTPS,
 which comes with the cluster deploy.
 
 ## Quick start

@@ -6,6 +6,7 @@
 #
 # With an NVIDIA GPU, add the GPU override for a much faster voice:
 #   docker compose -f compose.yaml -f compose.gpu.yaml up --build
+# RTX 50-series (Blackwell) cards need compose.blackwell.yaml instead.
 
 name: bookit
 
@@ -57,7 +58,10 @@ services:
     <<: *bookit
     command: ["bookit-service", "api"]
     ports:
-      - "${BOOKIT_PORT:-8080}:8000"
+      # This machine only by default: local sign-in shows the link on the page,
+      # so anyone who can reach the port can sign in as anyone. To reach it from
+      # another device on a network you trust, set BOOKIT_PORT=8080.
+      - "${BOOKIT_PORT:-127.0.0.1:8080}:8000"
 
   worker:
     <<: *bookit
