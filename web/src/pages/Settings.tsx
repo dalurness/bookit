@@ -1,30 +1,12 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
-import { api } from "../api";
+import { api, modelName, type Provider } from "../api";
 
 export function SettingsPage() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
-  const [key, setKey] = useState("");
-  const [editing, setEditing] = useState(false);
-
-  const save = useMutation({
-    mutationFn: () => api.saveKey(key),
-    onSuccess: () => {
-      setKey("");
-      setEditing(false);
-      qc.invalidateQueries({ queryKey: ["me"] });
-    },
-  });
-  const remove = useMutation({
-    mutationFn: api.deleteKey,
-    onSuccess: () => {
-      save.reset();
-      qc.invalidateQueries({ queryKey: ["me"] });
-    },
-  });
   const logout = useMutation({
     mutationFn: api.logout,
     onSuccess: () => {
@@ -33,75 +15,131 @@ export function SettingsPage() {
     },
   });
 
-  const m = me.data;
-  const showForm = editing || (m && !m.has_anthropic_key);
-
   return (
     <div className="mx-auto max-w-xl space-y-10">
       <h1 className="text-2xl font-bold tracking-tight">Settings</h1>
 
       <section className="space-y-4">
         <div>
-          <h2 className="text-lg font-semibold">Anthropic API key</h2>
+          <h2 className="text-lg font-semibold">AI providers</h2>
           <p className="mt-1 text-sm text-stone-400">
-            Articles you add are rewritten by Claude using your own key, so the cost lands on your Anthropic account.
-            The key is encrypted before it is stored and is only decrypted by the worker while it runs your articles.
-            It is never shown again, here or anywhere else.
+            Articles you add are rewritten with your own API key, so the cost lands on your account with that provider.
+            One key is enough. Add more and you can choose between them for each article.
+            Keys are encrypted before they are stored, only decrypted while your articles run, and never shown again.
           </p>
         </div>
-
-        {m?.has_anthropic_key && !editing && (
-          <div className="flex items-center gap-3 rounded-xl border border-white/10 px-4 py-3">
-            <span className="flex-1 font-mono text-sm">sk-ant-…{m.anthropic_key_hint}</span>
-            <button onClick={() => setEditing(true)} className="rounded-full px-3 py-1.5 text-sm text-amber-400 hover:bg-white/10">Replace</button>
-            <button onClick={() => remove.mutate()} disabled={remove.isPending} className="rounded-full px-3 py-1.5 text-sm text-red-400 hover:bg-white/10">Remove</button>
-          </div>
-        )}
-        {save.data?.warning && <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-300">{save.data.warning}</p>}
-
-        {showForm && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              save.mutate();
-            }}
-            className="space-y-3"
-          >
-            <input
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
-              required
-              value={key}
-              onChange={(e) => setKey(e.target.value)}
-              placeholder="sk-ant-api03-…"
-              className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2.5 font-mono text-sm outline-none focus:border-amber-500"
-            />
-            <p className="text-xs text-stone-500">
-              Create one in the Claude Console under API keys. Saving checks it with Anthropic first.
-            </p>
-            {save.error && <p className="text-sm text-red-400">{save.error.message}</p>}
-            <div className="flex gap-2">
-              <button disabled={save.isPending} className="rounded-full bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950 hover:bg-amber-400 disabled:opacity-60">
-                {save.isPending ? "Checking…" : "Save key"}
-              </button>
-              {editing && (
-                <button type="button" onClick={() => setEditing(false)} className="rounded-full px-4 py-2 text-sm text-stone-400 hover:bg-white/10">
-                  Cancel
-                </button>
-              )}
-            </div>
-          </form>
-        )}
+        <ul className="divide-y divide-white/10 rounded-xl border border-white/10">
+          {me.data?.providers.map((p) => <ProviderKey key={p.id} p={p} />)}
+        </ul>
       </section>
 
       <section className="space-y-3">
         <h2 className="text-lg font-semibold">Account</h2>
-        <p className="text-sm text-stone-400">Signed in as <span className="text-stone-200">{m?.email}</span></p>
+        <p className="text-sm text-stone-400">Signed in as <span className="text-stone-200">{me.data?.email}</span></p>
         <button onClick={() => logout.mutate()} className="rounded-full border border-white/10 px-4 py-2 text-sm hover:bg-white/5">
           Sign out
         </button>
       </section>
     </div>
+  );
+}
+
+function ProviderKey({ p }: { p: Provider }) {
+  const qc = useQueryClient();
+  const [key, setKey] = useState("");
+  const [editing, setEditing] = useState(false);
+  const refresh = () => qc.invalidateQueries({ queryKey: ["me"] });
+
+  const save = useMutation({
+    mutationFn: () => api.saveKey(p.id, key),
+    onSuccess: () => {
+      setKey("");
+      setEditing(false);
+      refresh();
+    },
+  });
+  const remove = useMutation({
+    mutationFn: () => api.deleteKey(p.id),
+    onSuccess: () => {
+      save.reset();
+      refresh();
+    },
+  });
+  const close = () => {
+    setKey("");
+    save.reset();
+    setEditing(false);
+  };
+  const error = save.error ?? remove.error;
+
+  return (
+    <li className="space-y-3 px-4 py-3">
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <h3 className="font-medium">{p.label}</h3>
+          <p className="text-xs text-stone-500">{p.models.map(modelName).join(" and ")}</p>
+        </div>
+        {p.has_key && <span className="font-mono text-sm text-stone-300">…{p.key_hint}</span>}
+        {!editing && (
+          <button
+            onClick={() => setEditing(true)}
+            aria-label={`${p.has_key ? "Replace" : "Add"} ${p.label} key`}
+            className="rounded-full px-3 py-1.5 text-sm text-amber-400 hover:bg-white/10"
+          >
+            {p.has_key ? "Replace" : "Add key"}
+          </button>
+        )}
+        {p.has_key && !editing && (
+          <button
+            onClick={() => remove.mutate()}
+            disabled={remove.isPending}
+            aria-label={`Remove ${p.label} key`}
+            className="rounded-full px-3 py-1.5 text-sm text-red-400 hover:bg-white/10"
+          >
+            Remove
+          </button>
+        )}
+      </div>
+
+      {save.data?.warning && p.has_key && (
+        <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-300">{save.data.warning}</p>
+      )}
+
+      {editing && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate();
+          }}
+          className="space-y-3"
+        >
+          <input
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            required
+            autoFocus
+            aria-label={`${p.label} API key`}
+            value={key}
+            onChange={(e) => setKey(e.target.value)}
+            placeholder={p.placeholder}
+            className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2.5 font-mono text-sm outline-none focus:border-amber-500"
+          />
+          <p className="text-xs text-stone-500">
+            <a href={p.keys_url} target="_blank" rel="noreferrer" className="underline hover:text-stone-300">Create a key at {p.label}</a>.
+            {" "}Saving checks it there first.{p.note && ` ${p.note}`}
+          </p>
+          <div className="flex gap-2">
+            <button disabled={save.isPending} className="rounded-full bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950 hover:bg-amber-400 disabled:opacity-60">
+              {save.isPending ? "Checking…" : "Save key"}
+            </button>
+            <button type="button" onClick={close} className="rounded-full px-4 py-2 text-sm text-stone-400 hover:bg-white/10">
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+      {error && <p className="text-sm text-red-400">{error.message}</p>}
+    </li>
   );
 }

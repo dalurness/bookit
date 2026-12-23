@@ -168,3 +168,29 @@ def test_pronunciations_are_fixed():
     assert speech.normalize("Run kubectl get pods. Kubectl talks to etcd.") == (
         "Run kube control get pods. kube control talks to et see dee."
     )
+
+
+def test_an_image_the_provider_cannot_use_is_skipped(tmp_path, monkeypatch):
+    from bookit import ai_stages, pipeline
+    from bookit.providers import ProviderError
+
+    page = tmp_path / "page.html"
+    page.write_text(FIXTURE)
+    monkeypatch.setattr(ai_stages, "triage", lambda router, meta, chs: ai_stages.heuristic_triage(chs))
+    error = ProviderError("OpenAI", "request", 400, "unsupported image")
+
+    def describe(*args):
+        raise error
+
+    monkeypatch.setattr(ai_stages, "describe_image", describe)
+    log: list[str] = []
+    opts = pipeline.Options(source=str(page), url="https://example.com/pods", work_root=tmp_path, stop_after="images", log=log.append)
+    work = pipeline.run(opts)
+    assert (work / "images.json").read_text() == "{}"
+    assert any("skipping that image" in line for line in log)
+
+    # Anything else, such as a rejected key, still stops the run.
+    error = ProviderError("OpenAI", "auth", 401)
+    opts.redo = "images"
+    with pytest.raises(ProviderError):
+        pipeline.run(opts)

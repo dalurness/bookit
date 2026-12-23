@@ -21,8 +21,9 @@ Then open <http://localhost:8080>:
 
 1. Enter any email. There is no mail server locally, so the page shows a
    **Sign in** button instead of sending a link.
-2. Open **Settings** and paste your Anthropic API key. It is checked with
-   Anthropic, then stored encrypted; only its last four characters are shown.
+2. Open **Settings** and paste an API key from Anthropic, OpenAI, Google Gemini,
+   xAI (Grok) or OpenRouter. It is checked with that provider, then stored encrypted; only
+   its last four characters are shown. Save several to choose per article.
 3. **+ Add** a link. Tick *Quick test* to narrate only the first chapters while
    trying things out, or pick *Read as is, without AI* for a free run.
 4. The article page shows each stage as it runs, with a log. When it is done,
@@ -78,6 +79,7 @@ Useful flags:
 | `--max-chapters N` | Narrate only the first N chapters, for quick listening tests |
 | `--redo STAGE` | Throw away one stage's saved output (and everything after it) and re-run, e.g. `--redo adapt` after changing a prompt |
 | `--stop-after STAGE` | Stop early, e.g. `--stop-after adapt` to read the script before spending time on audio |
+| `--provider openai` | Which AI provider rewrites the article: `anthropic` (default), `openai`, `google`, `xai` or `openrouter` |
 | `--voice af_heart` / `--speed 1.1` | Kokoro voice and speed |
 | `--tts http --tts-url http://kokoro:8880` | Use a Kokoro-FastAPI server (or any OpenAI-compatible `/v1/audio/speech`) instead of local CPU |
 | `--config my.toml` | Change which model does which job |
@@ -92,14 +94,28 @@ a prompt change re-runs only what it affects.
 1. **fetch**: plain HTTP. Refuses private and cluster addresses on every redirect hop.
 2. **extract**: pages with `<article>` or `<main>` are walked directly; others go through trafilatura. Hidden tooltips and code line numbers are removed first. Interactive widgets (demos, simulators, step-throughs) are marked, so the rewrite turns them into a spoken walkthrough instead of reading their buttons and labels.
 3. **chapters**: split at the shallowest heading level used more than once; long runs without headings are cut into parts.
-4. **triage** (Haiku 5.5): is it an article, which chapters to skip (quizzes, cheat sheets), which are dense.
-5. **images** (Haiku 5.5 vision): one to three spoken sentences per informative image.
-6. **adapt**: the listening rewrite, one call per chapter. Plain chapters go to Haiku 5.5, chapters with code or tables to Sonnet 5.5. A rewrite that comes back more than 15% shorter than the chapter's prose is retried on the next model up.
-7. **listing** (Haiku 5.5): library blurb and tags.
+4. **triage** (light model): is it an article, which chapters to skip (quizzes, cheat sheets), which are dense.
+5. **images** (light model): one to three spoken sentences per informative image.
+6. **adapt**: the listening rewrite, one call per chapter. Plain chapters go to the light model, chapters with code or tables to the strong one. A rewrite that comes back more than 15% shorter than the chapter's prose is retried on the strong model.
+7. **listing** (light model): library blurb and tags.
 8. **speech**: deterministic clean-up (URLs, abbreviations, symbols, and a fixed pronunciation list in `speech.py` so names like kubectl always sound the same), then Kokoro, paragraph by paragraph with pauses.
 9. **package**: ffmpeg joins everything into one AAC `.m4a` with chapter markers, loudness normalized, cover embedded.
 
-Model routing, effort levels, prices and the per-article budget (default $1)
+Each AI provider has a light and a strong model:
+
+| Provider | Light | Strong | Key for the command line |
+| --- | --- | --- | --- |
+| Anthropic (default) | `claude-haiku-5-5` | `claude-sonnet-5-5` | `ANTHROPIC_API_KEY` |
+| OpenAI | `gpt-6-luna` | `gpt-6.2-sol` | `OPENAI_API_KEY` |
+| Google Gemini | `gemini-3.5-flash-lite` | `gemini-helium` | `GEMINI_API_KEY` |
+| xAI Grok | `grok-4.3` | `grok-4.7` | `XAI_API_KEY` |
+| OpenRouter | `anthropic/claude-haiku-5.5` | `anthropic/claude-sonnet-5.5` | `OPENROUTER_API_KEY` |
+
+OpenRouter can run models from any maker: change its two lines in the config.
+Adding a provider means one adapter in [`providers.py`](src/bookit/providers.py)
+and its models and prices in the config.
+
+These models, effort levels, prices and the per-article budget (default $1)
 live in [`src/bookit/default_config.toml`](src/bookit/default_config.toml). A model
 named `ollama/<name>` runs on a local Ollama server instead.
 
@@ -112,10 +128,11 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
 - **Accounts**: sign-in by emailed link, open sign-up. The library is visible
   to signed-in users only. Sessions are HttpOnly cookies; only hashes of
   tokens are stored.
-- **Per-user Anthropic keys**: each user saves their own key in Settings. It is
-  encrypted with AES-256-GCM, bound to the user's id, under a server key from
+- **Per-user API keys**: each user saves their own key for one or more AI
+  providers in Settings. Keys are encrypted with AES-256-GCM, bound to the
+  user's id and the provider, under a server key from
   `BOOKIT_SECRET_KEY` (or a generated `secret.key` in the data directory). The
-  worker decrypts it only for the length of that user's job. An article
+  worker decrypts one only for the length of that user's job. An article
   submitted without AI needs no key.
 - **Queue**: the `jobs` table. Workers claim jobs with
   `SELECT … FOR UPDATE SKIP LOCKED`, keep a heartbeat, and requeue jobs whose

@@ -1,8 +1,8 @@
-"""Encryption for secrets stored in the database (users' Anthropic API keys).
+"""Encryption for secrets stored in the database (users' AI provider keys).
 
 AES-256-GCM with a server key that never touches the database. Each ciphertext
-is bound to its owner's user id as associated data, so a key copied into
-another user's row will not decrypt.
+is bound to its owner's user id and its provider as associated data, so a key
+copied into another row will not decrypt, and never reaches another provider.
 
 The server key comes from BOOKIT_SECRET_KEY (base64 of 32 random bytes; set it
 from a SOPS secret in the cluster). Without it, a key is generated once into
@@ -54,17 +54,17 @@ def _server_key() -> bytes:
     return key
 
 
-def _aad(user_id: str, purpose: str) -> bytes:
-    return f"bookit:{purpose}:{user_id}".encode()
+def _aad(user_id: str, provider: str) -> bytes:
+    return f"bookit:{provider}-key:{user_id}".encode()
 
 
-def encrypt(plaintext: str, user_id: str, purpose: str = "anthropic-key") -> bytes:
+def encrypt(plaintext: str, user_id: str, provider: str) -> bytes:
     nonce = os.urandom(12)
-    return _VERSION + nonce + AESGCM(_server_key()).encrypt(nonce, plaintext.encode(), _aad(user_id, purpose))
+    return _VERSION + nonce + AESGCM(_server_key()).encrypt(nonce, plaintext.encode(), _aad(user_id, provider))
 
 
-def decrypt(blob: bytes, user_id: str, purpose: str = "anthropic-key") -> str:
+def decrypt(blob: bytes, user_id: str, provider: str) -> str:
     if not blob or blob[:1] != _VERSION:
         raise KeyUnavailable("unknown ciphertext format")
     nonce, ct = blob[1:13], blob[13:]
-    return AESGCM(_server_key()).decrypt(nonce, ct, _aad(user_id, purpose)).decode()
+    return AESGCM(_server_key()).decrypt(nonce, ct, _aad(user_id, provider)).decode()

@@ -1,7 +1,8 @@
 """Model routing, calls and cost accounting.
 
-Each pipeline stage names itself; the config maps the stage to a model, an
-effort level and a token limit. Every call is recorded in the ledger with its
+Each pipeline stage names itself; the config maps the stage to a model tier
+(light or strong), an effort level and a token limit, and each AI provider to
+the model it uses for each tier. Every call is recorded in the ledger with its
 token counts and dollar cost, and the ledger enforces the per-article budget.
 """
 
@@ -14,28 +15,32 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-import anthropic
 import httpx
 
-# Models that support the server-side refusal fallback ("default" routing).
-_FALLBACK_MODELS = {"claude-sonnet-5-5", "claude-opus-5-5"}
+from . import providers
+from .providers import DEFAULT_PROVIDER
+
+TIERS = ("light", "strong")
 
 
 class BudgetExceeded(Exception):
     pass
 
 
-class ModelRefused(Exception):
-    pass
-
-
 def load_config(path: Path | None = None) -> dict[str, Any]:
-    text = (
-        path.read_text()
-        if path
-        else resources.files("bookit").joinpath("default_config.toml").read_text()
-    )
-    return tomllib.loads(text)
+    default = tomllib.loads(resources.files("bookit").joinpath("default_config.toml").read_text())
+    if path is None:
+        return default
+    config = tomllib.loads(path.read_text())
+    # A custom config can leave these out, or list only what it changes.
+    for table in ("providers", "prices"):
+        config[table] = {**default[table], **config.get(table, {})}
+    return config
+
+
+def resolve_model(config: dict[str, Any], provider: str, name: str) -> str:
+    """Turn a tier into the provider's model. Any other name is already a model."""
+    return config["providers"][provider][name] if name in TIERS else name
 
 
 @dataclass
@@ -78,17 +83,22 @@ class Ledger:
 
 
 class Router:
-    def __init__(self, config: dict[str, Any], ledger: Ledger, api_key: str | None = None):
+    def __init__(
+        self, config: dict[str, Any], ledger: Ledger, provider: str = DEFAULT_PROVIDER, api_key: str | None = None
+    ):
+        if provider not in config["providers"]:
+            raise ValueError(f"no models configured for AI provider {provider!r}")
         self.config = config
         self.ledger = ledger
-        self.api_key = api_key  # None: the SDK reads the environment or an `ant auth login` profile
-        self._claude: anthropic.Anthropic | None = None
+        self.provider = provider
+        self.api_key = api_key  # None: the SDK reads the provider's environment variable
+        self._adapter: providers.Adapter | None = None
 
     @property
-    def claude(self) -> anthropic.Anthropic:
-        if self._claude is None:
-            self._claude = anthropic.Anthropic(api_key=self.api_key) if self.api_key else anthropic.Anthropic()
-        return self._claude
+    def adapter(self) -> providers.Adapter:
+        if self._adapter is None:
+            self._adapter = providers.connect(self.provider, self.api_key)
+        return self._adapter
 
     def stage(self, name: str) -> dict[str, Any]:
         return self.config["stages"][name]
@@ -107,84 +117,64 @@ class Router:
     def complete(
         self,
         stage: str,
-        system: list[dict[str, Any]] | str,
-        content: list[dict[str, Any]] | str,
+        system: list[str] | str,
+        text: str,
+        image_url: str | None = None,
         schema: dict[str, Any] | None = None,
         model: str | None = None,
         note: str = "",
     ) -> tuple[str, str]:
-        """Run one call for a stage. Returns (text, model). With a schema, text is JSON."""
+        """Run one call for a stage. Returns (text, model). With a schema, text is JSON.
+
+        A system prompt given as a list is one that later calls repeat, so it is cached.
+        """
         self.ledger.check()
         cfg = self.stage(stage)
-        model = model or cfg["model"]
-        if model.startswith("ollama/"):
-            text, call = self._ollama(stage, model, system, content, schema)
-        else:
-            text, call = self._anthropic(stage, model, cfg, system, content, schema)
-        call.note = note
-        call.usd = self._cost(model, call)
-        self.ledger.calls.append(call)
-        return text, model
-
-    def _anthropic(self, stage, model, cfg, system, content, schema) -> tuple[str, Call]:
-        output_config: dict[str, Any] = {"effort": cfg.get("effort", "low")}
-        if schema:
-            output_config["format"] = {"type": "json_schema", "schema": schema}
-        kwargs: dict[str, Any] = dict(
+        model = resolve_model(self.config, self.provider, model or cfg["model"])
+        req = providers.Request(
+            name=stage,
             model=model,
+            system=[system] if isinstance(system, str) else system,
+            text=text,
+            image_url=image_url,
+            schema=schema,
+            effort=cfg.get("effort", "low"),
             max_tokens=cfg.get("max_tokens", 16000),
-            system=system,
-            messages=[{"role": "user", "content": content}],
-            output_config=output_config,
+            cache_system=not isinstance(system, str),
         )
-        if model in _FALLBACK_MODELS:
-            resp = self.claude.beta.messages.create(
-                betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs
-            )
-        else:
-            resp = self.claude.messages.create(**kwargs)
-        if resp.stop_reason == "refusal":
-            details = getattr(resp, "stop_details", None)
-            raise ModelRefused(f"{model} declined the {stage} request: {getattr(details, 'category', None)}")
-        if resp.stop_reason == "max_tokens":
-            raise RuntimeError(f"{stage} on {model} hit max_tokens; raise it in the config")
-        text = "".join(b.text for b in resp.content if b.type == "text")
-        u = resp.usage
+        reply = self._ollama(req) if model.startswith("ollama/") else self.adapter.complete(req)
         call = Call(
             stage=stage,
-            model=resp.model or model,
-            input_tokens=u.input_tokens,
-            output_tokens=u.output_tokens,
-            cache_read_tokens=u.cache_read_input_tokens or 0,
-            cache_write_tokens=u.cache_creation_input_tokens or 0,
+            model=reply.model,
+            input_tokens=reply.input_tokens,
+            output_tokens=reply.output_tokens,
+            cache_read_tokens=reply.cache_read_tokens,
+            cache_write_tokens=reply.cache_write_tokens,
+            note=note,
         )
-        return text, call
+        call.usd = self._cost(model, call) if reply.usd is None else reply.usd
+        self.ledger.calls.append(call)
+        return reply.text, model
 
-    def _ollama(self, stage, model, system, content, schema) -> tuple[str, Call]:
-        def flat(x: list[dict[str, Any]] | str) -> str:
-            if isinstance(x, str):
-                return x
-            return "\n\n".join(b["text"] for b in x if b.get("type") == "text")
-
+    def _ollama(self, req: providers.Request) -> providers.Reply:
         body: dict[str, Any] = {
-            "model": model.removeprefix("ollama/"),
+            "model": req.model.removeprefix("ollama/"),
             "messages": [
-                {"role": "system", "content": flat(system)},
-                {"role": "user", "content": flat(content)},
+                {"role": "system", "content": "\n\n".join(req.system)},
+                {"role": "user", "content": req.text},
             ],
             "stream": False,
             "think": False,
         }
-        if schema:
-            body["format"] = schema
+        if req.schema:
+            body["format"] = req.schema
         url = self.config.get("ollama", {}).get("url", "http://localhost:11434")
         r = httpx.post(f"{url}/api/chat", json=body, timeout=600)
         r.raise_for_status()
         data = r.json()
-        call = Call(
-            stage=stage,
-            model=model,
+        return providers.Reply(
+            text=data["message"]["content"],
+            model=req.model,
             input_tokens=data.get("prompt_eval_count", 0),
             output_tokens=data.get("eval_count", 0),
         )
-        return data["message"]["content"], call

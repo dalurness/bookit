@@ -46,11 +46,19 @@ class User(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(320), unique=True)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    # The user's Anthropic API key, AES-GCM encrypted (see crypto.py). Only the
-    # last four characters are kept in the clear, to show which key is saved.
-    anthropic_key_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
-    anthropic_key_hint: Mapped[str | None] = mapped_column(String(8))
-    anthropic_key_updated_at: Mapped[datetime | None]
+
+
+class ProviderKey(Base):
+    """A user's API key for one AI provider, AES-GCM encrypted (see crypto.py).
+    Only the last four characters are kept in the clear, to show which key is saved."""
+
+    __tablename__ = "provider_keys"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)  # an id from providers.PROVIDERS
+    key_enc: Mapped[bytes] = mapped_column(LargeBinary)
+    hint: Mapped[str] = mapped_column(String(8))
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
 class LoginToken(Base):
@@ -117,7 +125,7 @@ class Job(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
     status: Mapped[str] = mapped_column(String(16), default="queued", index=True)  # queued, running, done, failed
     stage: Mapped[str | None] = mapped_column(String(16))
-    options: Mapped[dict[str, Any]] = mapped_column(default=dict)  # offline, max_chapters
+    options: Mapped[dict[str, Any]] = mapped_column(default=dict)  # offline, max_chapters, provider
     log: Mapped[list[Any]] = mapped_column(default=list)  # [{"t": iso time, "msg": ...}]
     error: Mapped[str | None] = mapped_column(Text)
     cost_usd: Mapped[float] = mapped_column(Float, default=0.0)

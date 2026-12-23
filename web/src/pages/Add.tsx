@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
-import { api } from "../api";
+import { api, modelName } from "../api";
 
 export function AddPage() {
   const qc = useQueryClient();
@@ -12,10 +12,14 @@ export function AddPage() {
   const [quick, setQuick] = useState(false);
   const [chapters, setChapters] = useState(2);
 
-  const hasKey = me.data?.has_anthropic_key ?? false;
+  const [picked, setPicked] = useState<string | null>(null);
+
+  const usable = me.data?.providers.filter((p) => p.has_key) ?? [];
+  const provider = usable.find((p) => p.id === (picked ?? me.data?.default_provider)) ?? usable[0];
+  const hasKey = provider !== undefined;
   const offline = mode === "offline" || !hasKey;
   const submit = useMutation({
-    mutationFn: () => api.submit(url, offline, quick ? chapters : null),
+    mutationFn: () => api.submit(url, offline, quick ? chapters : null, offline ? null : provider!.id),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["articles"] });
       qc.invalidateQueries({ queryKey: ["me"] });
@@ -50,13 +54,26 @@ export function AddPage() {
         <fieldset className="space-y-2">
           <legend className="mb-1.5 text-sm text-stone-400">Narration</legend>
           <Choice checked={!offline} onChange={() => setMode("ai")} title="Rewritten for listening" disabled={!hasKey}>
-            Claude turns tables into comparisons, describes code and images, and smooths out links and lists. Uses your Anthropic key; most articles cost a few cents.
-            {!hasKey && (
+            Tables become comparisons, code and images are described, and links and lists are smoothed out.
+            {provider && ` Uses your ${provider.label} key (${provider.models.map(modelName).join(" and ")}).`}
+            {me.data && !hasKey && (
               <span className="mt-1 block text-amber-400">
-                <Link to="/settings" className="underline">Add your Anthropic API key</Link> to use this.
+                <Link to="/settings" className="underline">Add an API key</Link> from Anthropic, OpenAI, Google Gemini, xAI or OpenRouter to use this.
               </span>
             )}
           </Choice>
+          {!offline && usable.length > 1 && (
+            <label className="flex items-center gap-3 px-1 text-sm text-stone-300">
+              AI provider
+              <select
+                value={provider?.id}
+                onChange={(e) => setPicked(e.target.value)}
+                className="rounded-lg border border-white/10 bg-stone-900 px-3 py-2 outline-none focus:border-amber-500"
+              >
+                {usable.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+              </select>
+            </label>
+          )}
           <Choice checked={offline} onChange={() => setMode("offline")} title="Read as is, without AI">
             Free. Prose is read straight through; code and tables are only announced.
           </Choice>
