@@ -10,6 +10,7 @@ Two backends behind one interface:
 from __future__ import annotations
 
 import io
+import time
 import urllib.request
 import wave
 from pathlib import Path
@@ -60,11 +61,18 @@ class HttpSpeech:
         self.voice, self.speed, self.model = voice, speed, model
         self.client = httpx.Client(timeout=600)
 
-    def speak(self, text: str) -> np.ndarray:
-        r = self.client.post(
-            self.url,
-            json={"model": self.model, "input": text, "voice": self.voice, "speed": self.speed, "response_format": "wav"},
-        )
+    def speak(self, text: str, attempts: int = 6) -> np.ndarray:
+        body = {"model": self.model, "input": text, "voice": self.voice, "speed": self.speed, "response_format": "wav"}
+        for attempt in range(attempts):
+            try:
+                r = self.client.post(self.url, json=body)
+                if r.status_code < 500 or attempt == attempts - 1:
+                    break
+            except httpx.TransportError:
+                # The speech server may still be starting (loading its model).
+                if attempt == attempts - 1:
+                    raise
+            time.sleep(min(30, 2 ** attempt))
         r.raise_for_status()
         return read_wav(r.content)
 

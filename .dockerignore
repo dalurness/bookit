@@ -1,0 +1,11 @@
+.git
+.venv
+**/__pycache__
+.pytest_cache
+work
+data
+web/node_modules
+web/dist
+*.m4a
+*.wav
+.env

@@ -1,0 +1,23 @@
+# NVIDIA RTX 50-series (Blackwell) GPU for the voice.
+#   docker compose -f compose.yaml -f compose.blackwell.yaml up --build
+#
+# The published kokoro-fastapi-gpu image ships CUDA 12.6 PyTorch wheels, which
+# have no kernels for Blackwell ("CUDA error: no kernel image is available").
+# Kokoro-FastAPI's own fix is to build its GPU image with the CUDA 12.8 wheels,
+# so this builds it from the tagged source. The first build takes a while.
+services:
+  kokoro:
+    image: kokoro-fastapi-gpu:v0.9.2-cu128
+    build:
+      context: https://github.com/remsky/Kokoro-FastAPI.git#v0.9.2
+      dockerfile: docker/gpu/Dockerfile.optimized
+      args:
+        GPU_EXTRA: gpu-cu128
+        CUDA_VERSION: 12.8.1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

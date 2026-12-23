@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from .pipeline import STAGES, Options, run
+from .pipeline import STAGES, NotAnArticle, Options, run
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -55,5 +55,7 @@ def main(argv: list[str] | None = None) -> None:
                 estimate=args.estimate,
             )
         )
+    except NotAnArticle as e:
+        sys.exit(str(e))
     except KeyboardInterrupt:
         sys.exit(130)

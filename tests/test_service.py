@@ -1,0 +1,238 @@
+"""Service tests: sign-in, encrypted per-user keys, the queue and the worker.
+
+They need a Postgres server. Point BOOKIT_TEST_DATABASE_URL at an empty
+database the tests may wipe, for example
+postgresql+psycopg://bookit:bookit@localhost:5432/bookit_test
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+DB_URL = os.environ.get("BOOKIT_TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(not DB_URL, reason="set BOOKIT_TEST_DATABASE_URL to run the service tests")
+
+FIXTURE = (Path(__file__).parent / "fixtures" / "sample.html").read_text()
+ARTICLE_URL = "https://example.com/pods"
+
+
+@pytest.fixture(scope="session")
+def service(tmp_path_factory):
+    data = tmp_path_factory.mktemp("data")
+    os.environ.update({
+        "BOOKIT_DATABASE_URL": DB_URL,
+        "BOOKIT_DATA_DIR": str(data),
+        "BOOKIT_DEV_LOGIN_LINKS": "1",
+        "BOOKIT_PUBLIC_URL": "http://testserver",
+    })
+    from bookit.service import crypto, db, settings
+    from bookit.service.cli import migrate
+
+    settings.get_settings.cache_clear()
+    crypto._server_key.cache_clear()
+    db.engine.cache_clear()
+    db._sessionmaker.cache_clear()
+    with db.engine().begin() as conn:
+        conn.exec_driver_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+    migrate()
+    return data
+
+
+@pytest.fixture
+def clean(service, monkeypatch):
+    from bookit import pipeline
+    from bookit.service import db
+
+    def no_network(url, accept):
+        raise RuntimeError("no network in tests")
+
+    monkeypatch.setattr(pipeline, "get_public", no_network)  # the cover image
+
+    with db.engine().begin() as conn:
+        conn.exec_driver_sql("TRUNCATE users, login_tokens, sessions, articles, jobs, listening_progress CASCADE")
+    return service
+
+
+def sign_in(email: str):
+    from fastapi.testclient import TestClient
+
+    from bookit.service.api import app
+
+    client = TestClient(app)
+    r = client.post("/api/auth/request", json={"email": email})
+    assert r.status_code == 200 and r.json()["sent"] is False
+    link = r.json()["dev_link"]
+    r = client.get(link.removeprefix("http://testserver"), follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    return client
+
+
+class SineVoice:
+    def speak(self, text: str) -> np.ndarray:
+        n = int(24000 * min(1.0, 0.02 * len(text.split())))
+        return (0.1 * np.sin(np.arange(n) * 2 * np.pi * 220 / 24000)).astype(np.float32)
+
+
+def test_key_encryption_is_bound_to_the_user(service):
+    from cryptography.exceptions import InvalidTag
+
+    from bookit.service import crypto
+
+    blob = crypto.encrypt("sk-ant-secret-1234", "user-a")
+    assert b"sk-ant" not in blob
+    assert crypto.decrypt(blob, "user-a") == "sk-ant-secret-1234"
+    with pytest.raises(InvalidTag):
+        crypto.decrypt(blob, "user-b")
+    assert (service / "secret.key").exists()
+
+
+def test_everything_needs_sign_in(clean):
+    from fastapi.testclient import TestClient
+
+    from bookit.service.api import app
+
+    client = TestClient(app)
+    for path in ("/api/me", "/api/articles"):
+        assert client.get(path).status_code == 401
+
+
+def test_sign_in_link_works_once(clean):
+    from fastapi.testclient import TestClient
+
+    from bookit.service.api import app
+
+    client = TestClient(app)
+    link = client.post("/api/auth/request", json={"email": "Dallin@Example.com "}).json()["dev_link"]
+    path = link.removeprefix("http://testserver")
+    assert client.get(path, follow_redirects=False).headers["location"] == "/"
+    assert client.get("/api/me").json()["email"] == "dallin@example.com"
+    again = TestClient(app).get(path, follow_redirects=False)
+    assert again.headers["location"].startswith("/login?error")
+    client.post("/api/auth/logout")
+    assert client.get("/api/me").status_code == 401
+
+
+def test_saved_key_is_encrypted_and_never_returned(clean, monkeypatch):
+    from bookit.service import api, db
+    from bookit.service.db import User
+
+    monkeypatch.setattr(api, "check_anthropic_key", lambda key: (True, None))
+    client = sign_in("a@example.com")
+    key = "sk-ant-api03-" + "x" * 40 + "WXYZ"
+    r = client.put("/api/me/anthropic-key", json={"key": key})
+    assert r.status_code == 200 and r.json()["anthropic_key_hint"] == "WXYZ"
+    me = client.get("/api/me").json()
+    assert me["has_anthropic_key"] and key not in str(me)
+    with db.session() as s:
+        user = s.query(User).one()
+        assert key.encode() not in user.anthropic_key_enc
+
+    monkeypatch.setattr(api, "check_anthropic_key", lambda key: (False, None))
+    assert client.put("/api/me/anthropic-key", json={"key": "sk-ant-bad-" + "y" * 20}).status_code == 422
+    assert client.get("/api/me").json()["anthropic_key_hint"] == "WXYZ"  # the old key stays
+
+    assert client.delete("/api/me/anthropic-key").status_code == 204
+    assert client.get("/api/me").json()["has_anthropic_key"] is False
+
+
+def test_submitting_with_ai_needs_a_key(clean):
+    client = sign_in("a@example.com")
+    r = client.post("/api/articles", json={"url": ARTICLE_URL})
+    assert r.status_code == 409
+    r = client.post("/api/articles", json={"url": ARTICLE_URL, "offline": True})
+    assert r.status_code == 200
+
+
+def test_offline_article_end_to_end(clean, monkeypatch):
+    from bookit import pipeline
+    from bookit.service import worker
+
+    monkeypatch.setattr(pipeline, "fetch", lambda url: (url, FIXTURE))
+    a = sign_in("a@example.com")
+    b = sign_in("b@example.com")
+    art = a.post("/api/articles", json={"url": ARTICLE_URL + "?utm_source=x", "offline": True}).json()["article"]
+    assert art["status"] == "queued" and art["mine"]
+
+    # Others don't see it until it's done; a second submission finds the same article.
+    assert b.get("/api/articles").json() == []
+    assert b.get(f"/api/articles/{art['id']}").status_code == 404
+    again = b.post("/api/articles", json={"url": ARTICLE_URL, "offline": True}).json()
+    assert again["existing"] and again["article"]["id"] == art["id"]
+
+    job_id = worker.claim("test")
+    assert job_id is not None and worker.claim("test") is None
+    worker.process(job_id, voice=SineVoice())
+
+    detail = b.get(f"/api/articles/{art['id']}").json()
+    assert detail["status"] == "ready", detail["job"]
+    assert detail["title"] == "Pods Explained" and detail["author"] == "Jane Writer"
+    assert detail["duration_seconds"] > 1 and detail["chapters"]
+    assert detail["job"]["status"] == "done" and not detail["job"]["mine"]
+    assert any(e["msg"] == "stage: package" for e in detail["job"]["log"])
+    assert [x["id"] for x in b.get("/api/articles").json()] == [art["id"]]
+
+    r = b.get(f"/api/articles/{art['id']}/audio", headers={"Range": "bytes=0-99"})
+    assert r.status_code == 206 and len(r.content) == 100 and r.headers["content-type"] == "audio/mp4"
+
+    assert b.put(f"/api/articles/{art['id']}/progress", json={"position_seconds": 3.5}).status_code == 204
+    assert b.get(f"/api/articles/{art['id']}").json()["position_seconds"] == 3.5
+    assert a.get(f"/api/articles/{art['id']}").json()["position_seconds"] == 0
+
+    assert b.delete(f"/api/articles/{art['id']}").status_code == 403
+    assert a.delete(f"/api/articles/{art['id']}").status_code == 204
+    assert b.get("/api/articles").json() == []
+
+
+def test_worker_uses_the_submitters_key(clean, monkeypatch):
+    from bookit import llm, pipeline
+    from bookit.service import api, worker
+
+    monkeypatch.setattr(pipeline, "fetch", lambda url: (url, FIXTURE))
+    monkeypatch.setattr(api, "check_anthropic_key", lambda key: (True, None))
+    seen: list[str] = []
+
+    class FakeAnthropic:
+        def __init__(self, api_key=None, **kw):
+            seen.append(api_key)
+            raise RuntimeError("no network in tests")
+
+    monkeypatch.setattr(llm.anthropic, "Anthropic", FakeAnthropic)
+    a = sign_in("a@example.com")
+    b = sign_in("b@example.com")
+    a.put("/api/me/anthropic-key", json={"key": "sk-ant-api03-" + "a" * 40})
+    b.put("/api/me/anthropic-key", json={"key": "sk-ant-api03-" + "b" * 40})
+    art = b.post("/api/articles", json={"url": ARTICLE_URL}).json()["article"]
+
+    worker.process(worker.claim("test"), voice=SineVoice())
+    assert seen == ["sk-ant-api03-" + "b" * 40]
+    detail = b.get(f"/api/articles/{art['id']}").json()
+    assert detail["status"] == "failed"
+    assert "no network in tests" in detail["job"]["error"]
+    assert "sk-ant" not in str(detail)
+
+    # A retry resumes: the page is not fetched again.
+    monkeypatch.setattr(pipeline, "fetch", lambda url: pytest.fail("fetched twice"))
+    assert b.post(f"/api/articles/{art['id']}/retry", json={"offline": True}).status_code == 200
+    worker.process(worker.claim("test"), voice=SineVoice())
+    assert b.get(f"/api/articles/{art['id']}").json()["status"] == "ready"
+
+
+def test_stale_jobs_are_requeued(clean, monkeypatch):
+    from datetime import timedelta
+
+    from bookit.service import db, worker
+    from bookit.service.db import Job
+
+    client = sign_in("a@example.com")
+    client.post("/api/articles", json={"url": ARTICLE_URL, "offline": True})
+    job_id = worker.claim("dead-worker")
+    with db.session() as s:
+        s.get(Job, job_id).heartbeat_at = db.now() - timedelta(hours=1)
+        s.commit()
+    assert worker.requeue_stale() == 1
+    assert worker.claim("test") == job_id

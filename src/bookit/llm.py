@@ -78,15 +78,16 @@ class Ledger:
 
 
 class Router:
-    def __init__(self, config: dict[str, Any], ledger: Ledger):
+    def __init__(self, config: dict[str, Any], ledger: Ledger, api_key: str | None = None):
         self.config = config
         self.ledger = ledger
+        self.api_key = api_key  # None: the SDK reads the environment or an `ant auth login` profile
         self._claude: anthropic.Anthropic | None = None
 
     @property
     def claude(self) -> anthropic.Anthropic:
         if self._claude is None:
-            self._claude = anthropic.Anthropic()
+            self._claude = anthropic.Anthropic(api_key=self.api_key) if self.api_key else anthropic.Anthropic()
         return self._claude
 
     def stage(self, name: str) -> dict[str, Any]:

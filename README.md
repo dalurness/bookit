@@ -4,9 +4,56 @@ Turn a web article into an audiobook: paste a link, get an `.m4a` with chapters,
 rewritten for listening (tables spoken as comparisons, code described instead
 of read out, images described) and read by a natural voice.
 
-This is the first phase: a command-line pipeline to tune the rewrite and the
-voice on real articles before building the service and the app. The full plan
-is in the [architecture doc](https://claude.ai/artifact/CRrnfbrj3guS7Sbf8HWti5).
+It comes in two shapes that share one pipeline: a command line for tuning
+prompts and voices, and a web service with an installable app (sign in, add a
+link, listen). The full plan is in the
+[architecture doc](https://claude.ai/artifact/CRrnfbrj3guS7Sbf8HWti5).
+
+## Run it locally (docker compose)
+
+Needs Docker (Docker Desktop on Windows or macOS).
+
+```sh
+docker compose up --build
+```
+
+Then open <http://localhost:8080>:
+
+1. Enter any email. There is no mail server locally, so the page shows a
+   **Sign in** button instead of sending a link.
+2. Open **Settings** and paste your Anthropic API key. It is checked with
+   Anthropic, then stored encrypted; only its last four characters are shown.
+3. **+ Add** a link. Tick *Quick test* to narrate only the first chapters while
+   trying things out, or pick *Read as is, without AI* for a free run.
+4. The article page shows each stage as it runs, with a log. When it is done,
+   press play.
+
+The first start pulls the Kokoro voice image (a few GB) and can take a minute
+before the voice answers; the worker waits for it. With an NVIDIA GPU the voice
+is much faster:
+
+```sh
+docker compose -f compose.yaml -f compose.gpu.yaml up --build
+```
+
+RTX 50-series (Blackwell) cards need a voice image built for CUDA 12.8, which
+`compose.blackwell.yaml` builds from Kokoro-FastAPI's source (slow the first
+time):
+
+```sh
+docker compose -f compose.yaml -f compose.blackwell.yaml up --build
+```
+
+What runs: Postgres, the Kokoro-FastAPI voice server, the API (which also
+serves the app) and one worker. Audio, work files and the encryption key live
+in the `data` volume; `docker compose down -v` wipes everything.
+
+The app listens on this machine only (127.0.0.1:8080). Local sign-in shows the
+link on the page instead of emailing it, so anyone who can reach the port can
+sign in as anyone. To use it from a phone on a network you trust, open the port
+and point sign-in links at the PC:
+`BOOKIT_PORT=8080 BOOKIT_PUBLIC_URL=http://192.168.1.20:8080 docker compose up`. Installing it as an app needs HTTPS,
+which comes with the cluster deploy.
 
 ## Quick start
 
@@ -56,8 +103,57 @@ Model routing, effort levels, prices and the per-article budget (default $1)
 live in [`src/bookit/default_config.toml`](src/bookit/default_config.toml). A model
 named `ollama/<name>` runs on a local Ollama server instead.
 
+## The web service
+
+`src/bookit/service/` holds the service; `web/` holds the app (React, Vite,
+TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
+`bookit-service api` and `bookit-service worker`.
+
+- **Accounts**: sign-in by emailed link, open sign-up. The library is visible
+  to signed-in users only. Sessions are HttpOnly cookies; only hashes of
+  tokens are stored.
+- **Per-user Anthropic keys**: each user saves their own key in Settings. It is
+  encrypted with AES-256-GCM, bound to the user's id, under a server key from
+  `BOOKIT_SECRET_KEY` (or a generated `secret.key` in the data directory). The
+  worker decrypts it only for the length of that user's job. An article
+  submitted without AI needs no key.
+- **Queue**: the `jobs` table. Workers claim jobs with
+  `SELECT … FOR UPDATE SKIP LOCKED`, keep a heartbeat, and requeue jobs whose
+  worker died. Each article has its own work directory, so a retry resumes at
+  the first unfinished stage instead of paying for earlier ones again.
+- **Sharing**: a URL is narrated once and shared by everyone; adding a link
+  that already exists opens the existing audiobook.
+- **Limits**: `BOOKIT_DAILY_LIMIT` articles per user per day (20) and
+  `BOOKIT_MAX_WORDS` words per article (30,000), on top of the per-article
+  dollar budget in the model config.
+- **Player**: one `.m4a` per article served with Range requests, chapters and
+  sub-headings as jump points, 15/30 second skips, speed, sleep timer,
+  lock-screen controls (Media Session), and listening position synced to the
+  server.
+
+Settings are `BOOKIT_*` environment variables; see
+[`settings.py`](src/bookit/service/settings.py). The ones that matter outside
+compose: `BOOKIT_DATABASE_URL`, `BOOKIT_SECRET_KEY` (make one with
+`bookit-service gen-key`), `BOOKIT_PUBLIC_URL`, `BOOKIT_SMTP_*`,
+`BOOKIT_COOKIE_SECURE=1` behind HTTPS, and `BOOKIT_TTS_URL` (or `local` to run
+Kokoro inside the worker, with the `local-tts` extra).
+
+### Developing without Docker
+
+```sh
+uv sync --all-extras
+export BOOKIT_DATABASE_URL=postgresql+psycopg://bookit:bookit@localhost:5432/bookit
+export BOOKIT_DEV_LOGIN_LINKS=1 BOOKIT_PUBLIC_URL=http://localhost:5173 BOOKIT_TTS_URL=local
+uv run bookit-service api        # migrates, then serves on :8000
+uv run bookit-service worker
+cd web && npm install && npm run dev   # http://localhost:5173, proxies /api to :8000
+```
+
 ## Tests
 
 ```sh
 uv run pytest
 ```
+
+The service tests need an empty Postgres database they may wipe:
+`BOOKIT_TEST_DATABASE_URL=postgresql+psycopg://bookit:bookit@localhost:5432/bookit_test uv run pytest`.

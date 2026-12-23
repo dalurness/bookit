@@ -5,3 +5,7 @@ __pycache__/
 work/
 *.m4a
 *.wav
+data/
+web/node_modules/
+web/dist/
+.env
