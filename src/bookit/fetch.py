@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.request import getproxies
 
 import httpx
 
@@ -35,8 +36,8 @@ def normalize_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path or "/", urlencode(query), ""))
 
 
-def _check_public_host(url: str) -> None:
-    """Refuse hosts that resolve to private addresses.
+def _check_public_host(url: str) -> list[str]:
+    """Refuse hosts that resolve to private addresses. Returns the addresses.
 
     The fetcher runs inside the home network, so a URL pointing at 10.x, the
     cluster, or loopback must never be fetched on a user's behalf.
@@ -59,6 +60,23 @@ def _check_public_host(url: str) -> None:
         ip = ipaddress.ip_address(addr)
         if not ip.is_global:
             raise FetchError(f"refusing to fetch {host}: it resolves to a non-public address ({ip})")
+    return sorted(addrs, key=lambda a: ":" in a)  # IPv4 first: the cluster has no IPv6
+
+
+def _pinned(url: str, addrs: list[str]) -> tuple[str, dict]:
+    """The same request, sent to an address that was just checked.
+
+    Looking the name up again to connect would let a site answer with a public
+    address for the check and a private one for the connection.
+    """
+    parts = urlsplit(url)
+    if not addrs or getproxies():  # a proxy does its own lookup
+        return url, {}
+    ip = f"[{addrs[0]}]" if ":" in addrs[0] else addrs[0]
+    port = f":{parts.port}" if parts.port else ""
+    host = f"[{parts.hostname}]" if ":" in (parts.hostname or "") else parts.hostname
+    target = urlunsplit((parts.scheme, ip + port, parts.path, parts.query, ""))
+    return target, {"headers": {"Host": f"{host}{port}"}, "extensions": {"sni_hostname": parts.hostname}}
 
 
 def _get(url: str, accept: str, timeout: float) -> tuple[str, httpx.Response]:
@@ -66,10 +84,10 @@ def _get(url: str, accept: str, timeout: float) -> tuple[str, httpx.Response]:
     current = url
     with httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=timeout, follow_redirects=False) as client:
         for _ in range(MAX_REDIRECTS + 1):
-            _check_public_host(current)
-            resp = client.get(current)
+            target, extra = _pinned(current, _check_public_host(current))
+            resp = client.get(target, **extra)
             if resp.is_redirect:
-                current = str(resp.url.join(resp.headers["location"]))
+                current = urljoin(current, resp.headers["location"])
                 continue
             resp.raise_for_status()
             ctype = resp.headers.get("content-type", "")

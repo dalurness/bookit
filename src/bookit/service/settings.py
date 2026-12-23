@@ -23,6 +23,7 @@ class Settings:
     smtp_user: str
     smtp_password: str
     smtp_from: str
+    login_emails_per_hour: int  # across everyone
     dev_login_links: bool  # no SMTP: show the sign-in link in the page instead of mailing it
     cookie_secure: bool
     web_dir: Path | None  # built PWA to serve at /, if present
@@ -52,6 +53,7 @@ def get_settings() -> Settings:
         smtp_user=_env("SMTP_USER"),
         smtp_password=_env("SMTP_PASSWORD"),
         smtp_from=_env("SMTP_FROM", "Bookit <bookit@localhost>"),
+        login_emails_per_hour=int(_env("LOGIN_EMAILS_PER_HOUR", "30")),
         dev_login_links=_env("DEV_LOGIN_LINKS", "0") == "1",
         cookie_secure=_env("COOKIE_SECURE", "0") == "1",
         web_dir=Path(web) if web else None,

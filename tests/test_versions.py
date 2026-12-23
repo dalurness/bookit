@@ -253,3 +253,23 @@ def test_estimate_matches_a_measured_run():
     done = estimate(chapters, load_config(), "anthropic", done={0, 1})
     assert done.chapters_done == 2 and done.usd < est.usd / 2
     assert content_hash(chapters[0].blocks) != content_hash(chapters[1].blocks)
+
+
+def test_a_worker_told_to_exit_puts_its_job_back(world):
+    import threading
+
+    from bookit.service import settings, worker
+
+    ann = world.person("Ann")
+    art = submit(ann)
+    stopping = threading.Event()
+    world.ai.after[2] = stopping.set
+    worker.process(worker.claim("old"), voice=SineVoice(), stopping=stopping)
+    d = detail(ann, art)
+    assert (d["status"], d["chapters_done"]) == ("queued", 2)
+    world.work()
+    d = detail(ann, art)
+    assert d["status"] == "ready" and world.ai.rewrites == 4 and d["credits"][0]["chapters"] == 4
+    work = settings.get_settings().work_root / art["id"]
+    assert not (work / "audio").exists()  # only the finished file is kept
+    assert ann.get(f"/api/articles/{art['id']}/audio").status_code == 200

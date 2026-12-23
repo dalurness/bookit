@@ -194,3 +194,27 @@ def test_an_image_the_provider_cannot_use_is_skipped(tmp_path, monkeypatch):
     opts.redo = "images"
     with pytest.raises(ProviderError):
         pipeline.run(opts)
+
+
+def test_pages_are_fetched_from_the_address_that_was_checked(monkeypatch):
+    import httpx
+
+    from bookit import fetch
+
+    seen = []
+
+    def answer(request):
+        seen.append((str(request.url), request.headers["host"], request.extensions["sni_hostname"]))
+        if request.url.path == "/old":
+            return httpx.Response(302, headers={"location": "/new?x=1"})
+        return httpx.Response(200, headers={"content-type": "text/html"}, text="<p>hi</p>")
+
+    client = httpx.Client
+    monkeypatch.setattr(fetch, "getproxies", lambda: {})
+    monkeypatch.setattr(fetch.socket, "getaddrinfo", lambda host, port: [(0, 0, 0, "", ("93.184.215.14", 0))])
+    monkeypatch.setattr(fetch.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(answer), **kw))
+    assert fetch.fetch("https://example.com/old") == ("https://example.com/new?x=1", "<p>hi</p>")
+    assert seen == [
+        ("https://93.184.215.14/old", "example.com", "example.com"),
+        ("https://93.184.215.14/new?x=1", "example.com", "example.com"),
+    ]
