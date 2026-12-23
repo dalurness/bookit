@@ -5,8 +5,8 @@ SELECT ... FOR UPDATE SKIP LOCKED, so several workers can run side by side.
 Each job runs the same pipeline as the command line, in the article's own work
 directory, so a retried job resumes from the first unfinished stage.
 
-AI stages use the submitting user's Anthropic key, decrypted only for the
-length of the job and never logged.
+AI stages use the submitting user's key for the AI provider they chose,
+decrypted only for the length of the job and never logged.
 """
 
 from __future__ import annotations
@@ -26,9 +26,10 @@ from pathlib import Path
 from sqlalchemy import select, update
 
 from ..pipeline import NotAnArticle, Options, run
+from ..providers import DEFAULT_PROVIDER, PROVIDERS, ProviderError
 from ..tts import HttpSpeech, Voice
 from . import crypto
-from .db import Article, Job, User, now, session
+from .db import Article, Job, ProviderKey, now, session
 from .settings import get_settings
 
 log = logging.getLogger("bookit.worker")
@@ -161,16 +162,18 @@ def process(job_id: uuid.UUID, voice: Voice | None = None) -> None:
     with session() as db:
         job = db.get(Job, job_id)
         article = db.get(Article, job.article_id)
-        user = db.get(User, job.user_id) if job.user_id else None
         offline = bool(job.options.get("offline"))
         max_chapters = job.options.get("max_chapters")
         url, article_id = article.url, article.id
+        provider = job.options.get("provider") or DEFAULT_PROVIDER
         api_key = None
         if not offline:
-            if user is None or user.anthropic_key_enc is None:
-                _finish(job_id, "failed", "There's no Anthropic API key saved for the person who submitted this.")
+            saved = db.get(ProviderKey, (job.user_id, provider)) if job.user_id else None
+            if saved is None:
+                label = PROVIDERS[provider].label if provider in PROVIDERS else provider
+                _finish(job_id, "failed", f"There's no {label} API key saved for the person who submitted this.")
                 return
-            api_key = crypto.decrypt(user.anthropic_key_enc, str(user.id))
+            api_key = crypto.decrypt(saved.key_enc, str(job.user_id), provider)
 
     work = s.work_root / str(article_id)
     reporter = JobReporter(job_id, work)
@@ -184,6 +187,7 @@ def process(job_id: uuid.UUID, voice: Voice | None = None) -> None:
                 config_path=s.config_path,
                 voice=voice or _voice(),
                 max_chapters=max_chapters,
+                provider=provider,
                 api_key=api_key,
                 log=reporter.log,
                 on_stage=reporter.stage,
@@ -200,18 +204,8 @@ def process(job_id: uuid.UUID, voice: Voice | None = None) -> None:
 
 
 def _describe(e: Exception) -> str:
-    import anthropic
-
-    if isinstance(e, anthropic.AuthenticationError):
-        return "Anthropic rejected the API key. Check it in Settings, then retry."
-    if isinstance(e, anthropic.PermissionDeniedError):
-        return f"Anthropic refused the request (403): {e.message}"
-    if isinstance(e, anthropic.RateLimitError):
-        return "Anthropic rate limit or spending limit reached. Retry later."
-    if isinstance(e, anthropic.APIStatusError):
-        return f"Anthropic error {e.status_code}: {e.message}"
-    if isinstance(e, anthropic.APIConnectionError):
-        return "Couldn't reach Anthropic. Retry later."
+    if isinstance(e, ProviderError):
+        return f"{e} Check it in Settings, then retry." if e.kind == "auth" else str(e)
     return f"{type(e).__name__}: {e}"
 
 

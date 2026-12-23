@@ -1,8 +1,8 @@
 """The Bookit HTTP API, and the built PWA at /.
 
 Every route except sign-in needs a signed-in user: the library is visible to
-signed-in users only. AI stages run with the submitting user's own Anthropic
-key, stored encrypted (see crypto.py).
+signed-in users only. AI stages run with the submitting user's own key for the
+AI provider they chose, stored encrypted (see crypto.py).
 """
 
 from __future__ import annotations
@@ -23,9 +23,11 @@ from sqlalchemy.dialects.postgresql import JSONPATH
 from sqlalchemy.orm import Session
 
 from ..fetch import FetchError, normalize_url
+from ..llm import TIERS, load_config
+from ..providers import PROVIDERS, provider_of_key
 from . import auth, crypto
-from .db import Article, Job, ListeningProgress, User, get_db, now
-from .keys import check_anthropic_key
+from .db import Article, Job, ListeningProgress, ProviderKey, User, get_db, now
+from .keys import check_key, default_provider, saved_keys
 from .settings import get_settings
 
 log = logging.getLogger("bookit.api")
@@ -75,7 +77,7 @@ def logout(db: DB, bookit_session: str | None = Cookie(default=None)) -> Respons
     return resp
 
 
-# --- the signed-in user and their key -----------------------------------------
+# --- the signed-in user and their keys ----------------------------------------
 
 
 def _submitted_today(db: Session, user: User) -> int:
@@ -86,11 +88,24 @@ def _submitted_today(db: Session, user: User) -> int:
 @app.get("/api/me")
 def me(user: Me, db: DB) -> dict[str, Any]:
     s = get_settings()
+    keys = saved_keys(db, user)
+    models = load_config(s.config_path)["providers"]
     return {
         "email": user.email,
-        "has_anthropic_key": user.anthropic_key_enc is not None,
-        "anthropic_key_hint": user.anthropic_key_hint,
-        "anthropic_key_updated_at": user.anthropic_key_updated_at,
+        "providers": [
+            {
+                "id": p.id,
+                "label": p.label,
+                "keys_url": p.keys_url,
+                "placeholder": p.placeholder,
+                "note": p.note,
+                "models": [models[p.id][tier] for tier in reversed(TIERS)],
+                "has_key": p.id in keys,
+                "key_hint": keys[p.id].hint if p.id in keys else None,
+            }
+            for p in PROVIDERS.values()
+        ],
+        "default_provider": default_provider(db, user, keys),
         "submitted_today": _submitted_today(db, user),
         "daily_limit": s.daily_limit,
     }
@@ -100,27 +115,39 @@ class KeyBody(BaseModel):
     key: str = Field(min_length=20, max_length=300)
 
 
-@app.put("/api/me/anthropic-key")
-def save_key(body: KeyBody, user: Me, db: DB) -> dict[str, Any]:
+def _known_provider(provider: str) -> str:
+    if provider not in PROVIDERS:
+        raise HTTPException(404, "No such AI provider.")
+    return provider
+
+
+@app.put("/api/me/keys/{provider}")
+def save_key(provider: str, body: KeyBody, user: Me, db: DB) -> dict[str, Any]:
+    label = PROVIDERS[_known_provider(provider)].label
     key = body.key.strip()
     if any(c.isspace() for c in key):
         raise HTTPException(422, "An API key has no spaces in it.")
-    ok, warning = check_anthropic_key(key)
+    # Checking a key sends it to the provider, so catch one pasted in the wrong place first.
+    looks_like = provider_of_key(key)
+    if looks_like and looks_like != provider:
+        raise HTTPException(422, f"That looks like a key for {PROVIDERS[looks_like].label}, not {label}.")
+    ok, warning = check_key(provider, key)
     if not ok:
-        raise HTTPException(422, "Anthropic says that key is not valid.")
-    user.anthropic_key_enc = crypto.encrypt(key, str(user.id))
-    user.anthropic_key_hint = key[-4:]
-    user.anthropic_key_updated_at = now()
+        raise HTTPException(422, f"{label} says that key is not valid.")
+    db.merge(ProviderKey(
+        user_id=user.id, provider=provider, key_enc=crypto.encrypt(key, str(user.id), provider),
+        hint=key[-4:], updated_at=now(),
+    ))
     db.commit()
-    return {"saved": True, "anthropic_key_hint": user.anthropic_key_hint, "warning": warning}
+    return {"saved": True, "key_hint": key[-4:], "warning": warning}
 
 
-@app.delete("/api/me/anthropic-key", status_code=204)
-def delete_key(user: Me, db: DB) -> None:
-    user.anthropic_key_enc = None
-    user.anthropic_key_hint = None
-    user.anthropic_key_updated_at = now()
-    db.commit()
+@app.delete("/api/me/keys/{provider}", status_code=204)
+def delete_key(provider: str, user: Me, db: DB) -> None:
+    row = db.get(ProviderKey, (user.id, _known_provider(provider)))
+    if row is not None:
+        db.delete(row)
+        db.commit()
 
 
 # --- articles -----------------------------------------------------------------
@@ -141,6 +168,7 @@ def _job_out(job: Job | None, user: User) -> dict[str, Any] | None:
         "cost_usd": round(job.cost_usd, 4),
         "mine": job.user_id == user.id,
         "offline": bool(job.options.get("offline")),
+        "provider": job.options.get("provider"),
         "log": job.log[-30:],
         "created_at": job.created_at,
         "finished_at": job.finished_at,
@@ -228,17 +256,32 @@ def list_articles(
 class SubmitBody(BaseModel):
     url: str = Field(max_length=4000)
     offline: bool = False  # no AI: read prose as is, announce code and tables
+    provider: str | None = None  # None: the one used last
     max_chapters: int | None = Field(default=None, ge=1, le=200)  # for quick tests
 
 
-def _queue_job(db: Session, article: Article, user: User, offline: bool, max_chapters: int | None) -> Job:
+def _choose_provider(db: Session, user: User, wanted: str | None) -> str:
+    keys = saved_keys(db, user)
+    if wanted is not None:
+        if _known_provider(wanted) not in keys:
+            raise HTTPException(409, f"Add your {PROVIDERS[wanted].label} API key in Settings first.")
+        return wanted
+    provider = default_provider(db, user, keys)
+    if provider is None:
+        raise HTTPException(409, "Add an API key in Settings first, or choose “without AI”.")
+    return provider
+
+
+def _queue_job(
+    db: Session, article: Article, user: User, offline: bool, max_chapters: int | None, provider: str | None
+) -> Job:
     s = get_settings()
     if _submitted_today(db, user) >= s.daily_limit:
         raise HTTPException(429, f"You've hit today's limit of {s.daily_limit} articles.")
-    if not offline and user.anthropic_key_enc is None:
-        raise HTTPException(409, "Add your Anthropic API key in Settings first, or choose “without AI”.")
-    job = Job(article_id=article.id, user_id=user.id,
-              options={"offline": offline, "max_chapters": max_chapters})
+    options: dict[str, Any] = {"offline": offline, "max_chapters": max_chapters}
+    if not offline:
+        options["provider"] = _choose_provider(db, user, provider)
+    job = Job(article_id=article.id, user_id=user.id, options=options)
     article.status = "queued"
     article.offline = offline
     db.add(job)
@@ -258,7 +301,7 @@ def submit(body: SubmitBody, user: Me, db: DB) -> dict[str, Any]:
         article = Article(url=url, submitted_by=user.id)
         db.add(article)
         db.flush()
-    _queue_job(db, article, user, body.offline, body.max_chapters)
+    _queue_job(db, article, user, body.offline, body.max_chapters, body.provider)
     db.commit()
     return {"article": _article_out(article, user), "existing": False}
 
@@ -282,6 +325,7 @@ def get_article(article_id: uuid.UUID, user: Me, db: DB) -> dict[str, Any]:
 
 class RetryBody(BaseModel):
     offline: bool | None = None  # None: same as last time
+    provider: str | None = None  # None: the one used last
     max_chapters: int | None = Field(default=None, ge=1, le=200)
 
 
@@ -294,7 +338,7 @@ def retry(article_id: uuid.UUID, user: Me, db: DB, body: RetryBody = Body(defaul
     if a.status == "ready":
         raise HTTPException(409, "It's already done.")
     offline = a.offline if body.offline is None else body.offline
-    _queue_job(db, a, user, offline, body.max_chapters)
+    _queue_job(db, a, user, offline, body.max_chapters, body.provider)
     db.commit()
     return _article_out(a, user)
 

@@ -54,7 +54,7 @@ def clean(service, monkeypatch):
     monkeypatch.setattr(pipeline, "get_public", no_network)  # the cover image
 
     with db.engine().begin() as conn:
-        conn.exec_driver_sql("TRUNCATE users, login_tokens, sessions, articles, jobs, listening_progress CASCADE")
+        conn.exec_driver_sql("TRUNCATE users, provider_keys, login_tokens, sessions, articles, jobs, listening_progress CASCADE")
     return service
 
 
@@ -83,11 +83,13 @@ def test_key_encryption_is_bound_to_the_user(service):
 
     from bookit.service import crypto
 
-    blob = crypto.encrypt("sk-ant-secret-1234", "user-a")
+    blob = crypto.encrypt("sk-ant-secret-1234", "user-a", "anthropic")
     assert b"sk-ant" not in blob
-    assert crypto.decrypt(blob, "user-a") == "sk-ant-secret-1234"
+    assert crypto.decrypt(blob, "user-a", "anthropic") == "sk-ant-secret-1234"
     with pytest.raises(InvalidTag):
-        crypto.decrypt(blob, "user-b")
+        crypto.decrypt(blob, "user-b", "anthropic")
+    with pytest.raises(InvalidTag):
+        crypto.decrypt(blob, "user-a", "openai")
     assert (service / "secret.key").exists()
 
 
@@ -117,27 +119,79 @@ def test_sign_in_link_works_once(clean):
     assert client.get("/api/me").status_code == 401
 
 
-def test_saved_key_is_encrypted_and_never_returned(clean, monkeypatch):
+def accept_all_keys(monkeypatch):
+    from bookit.service import api
+
+    monkeypatch.setattr(api, "check_key", lambda provider, key: (True, None))
+
+
+def key_for(me: dict, provider: str) -> str | None:
+    return next(p["key_hint"] for p in me["providers"] if p["id"] == provider)
+
+
+def test_saved_keys_are_encrypted_and_never_returned(clean, monkeypatch):
     from bookit.service import api, db
-    from bookit.service.db import User
+    from bookit.service.db import ProviderKey
 
-    monkeypatch.setattr(api, "check_anthropic_key", lambda key: (True, None))
+    accept_all_keys(monkeypatch)
     client = sign_in("a@example.com")
-    key = "sk-ant-api03-" + "x" * 40 + "WXYZ"
-    r = client.put("/api/me/anthropic-key", json={"key": key})
-    assert r.status_code == 200 and r.json()["anthropic_key_hint"] == "WXYZ"
+    assert client.get("/api/me").json()["default_provider"] is None
+    ant, oai = "sk-ant-api03-" + "x" * 40 + "WXYZ", "sk-proj-" + "z" * 40 + "1234"
+    assert client.put("/api/me/keys/anthropic", json={"key": ant}).json()["key_hint"] == "WXYZ"
+    assert client.put("/api/me/keys/openai", json={"key": oai}).json()["key_hint"] == "1234"
     me = client.get("/api/me").json()
-    assert me["has_anthropic_key"] and key not in str(me)
+    assert ant not in str(me) and oai not in str(me)
+    assert (key_for(me, "anthropic"), key_for(me, "openai"), key_for(me, "google")) == ("WXYZ", "1234", None)
+    assert me["default_provider"] == "anthropic"
     with db.session() as s:
-        user = s.query(User).one()
-        assert key.encode() not in user.anthropic_key_enc
+        for row in s.query(ProviderKey):
+            assert ant.encode() not in row.key_enc and oai.encode() not in row.key_enc
 
-    monkeypatch.setattr(api, "check_anthropic_key", lambda key: (False, None))
-    assert client.put("/api/me/anthropic-key", json={"key": "sk-ant-bad-" + "y" * 20}).status_code == 422
-    assert client.get("/api/me").json()["anthropic_key_hint"] == "WXYZ"  # the old key stays
+    monkeypatch.setattr(api, "check_key", lambda provider, key: (False, None))
+    assert client.put("/api/me/keys/anthropic", json={"key": "sk-ant-bad-" + "y" * 20}).status_code == 422
+    assert key_for(client.get("/api/me").json(), "anthropic") == "WXYZ"  # the old key stays
 
-    assert client.delete("/api/me/anthropic-key").status_code == 204
-    assert client.get("/api/me").json()["has_anthropic_key"] is False
+    assert client.delete("/api/me/keys/anthropic").status_code == 204
+    me = client.get("/api/me").json()
+    assert key_for(me, "anthropic") is None and me["default_provider"] == "openai"
+    assert client.put("/api/me/keys/nope", json={"key": oai}).status_code == 404
+
+
+def test_a_key_is_never_sent_to_the_wrong_provider(clean, monkeypatch):
+    from bookit.service import api
+
+    monkeypatch.setattr(api, "check_key", lambda provider, key: pytest.fail("the key left the server"))
+    client = sign_in("a@example.com")
+    r = client.put("/api/me/keys/openai", json={"key": "sk-ant-api03-" + "x" * 40})
+    assert r.status_code == 422 and "Anthropic" in r.json()["detail"]
+
+
+def test_choosing_a_provider(clean, monkeypatch):
+    from bookit.service import worker
+
+    accept_all_keys(monkeypatch)
+    client = sign_in("a@example.com")
+    client.put("/api/me/keys/anthropic", json={"key": "sk-ant-api03-" + "a" * 40})
+    client.put("/api/me/keys/openai", json={"key": "sk-proj-" + "o" * 40})
+    submit = lambda n, **kw: client.post("/api/articles", json={"url": f"{ARTICLE_URL}/{n}", **kw})
+    used = lambda r: client.get(f"/api/articles/{r.json()['article']['id']}").json()["job"]["provider"]
+
+    assert used(submit(1)) == "anthropic"
+    assert used(submit(2, provider="openai")) == "openai"
+    assert client.get("/api/me").json()["default_provider"] == "openai"  # the last one used
+    assert used(submit(3)) == "openai"
+    assert submit(4, provider="google").status_code == 409
+    assert submit(5, provider="nope").status_code == 404
+
+    # A key removed while its article waits in the queue fails with a clear message.
+    client.delete("/api/me/keys/anthropic")
+    first = worker.claim("test")
+    worker.process(first, voice=SineVoice())
+    article = next(a for a in client.get("/api/articles").json() if a["url"].endswith("/1"))
+    assert "no Anthropic API key" in client.get(f"/api/articles/{article['id']}").json()["job"]["error"]
+    # Trying again can move it to another provider.
+    assert client.post(f"/api/articles/{article['id']}/retry", json={"provider": "openai"}).status_code == 200
+    assert client.get(f"/api/articles/{article['id']}").json()["job"]["provider"] == "openai"
 
 
 def test_submitting_with_ai_needs_a_key(clean):
@@ -244,31 +298,36 @@ def test_search_and_popular(clean):
 
 
 def test_worker_uses_the_submitters_key(clean, monkeypatch):
-    from bookit import llm, pipeline
-    from bookit.service import api, worker
+    from bookit import pipeline, providers
+    from bookit.service import worker
 
     monkeypatch.setattr(pipeline, "fetch", lambda url: (url, FIXTURE))
-    monkeypatch.setattr(api, "check_anthropic_key", lambda key: (True, None))
-    seen: list[str] = []
+    accept_all_keys(monkeypatch)
+    seen: list[tuple] = []
 
-    class FakeAnthropic:
-        def __init__(self, api_key=None, **kw):
-            seen.append(api_key)
-            raise RuntimeError("no network in tests")
+    class Rejects:
+        def complete(self, req):
+            seen.append(req.model)
+            raise providers.ProviderError("OpenAI", "auth", 401)
 
-    monkeypatch.setattr(llm.anthropic, "Anthropic", FakeAnthropic)
+    def connect(provider, api_key=None, **kw):
+        seen.append((provider, api_key))
+        return Rejects()
+
+    monkeypatch.setattr(providers, "connect", connect)
     a = sign_in("a@example.com")
     b = sign_in("b@example.com")
-    a.put("/api/me/anthropic-key", json={"key": "sk-ant-api03-" + "a" * 40})
-    b.put("/api/me/anthropic-key", json={"key": "sk-ant-api03-" + "b" * 40})
-    art = b.post("/api/articles", json={"url": ARTICLE_URL}).json()["article"]
+    a.put("/api/me/keys/openai", json={"key": "sk-proj-" + "a" * 40})
+    b.put("/api/me/keys/anthropic", json={"key": "sk-ant-api03-" + "b" * 40})
+    b.put("/api/me/keys/openai", json={"key": "sk-proj-" + "b" * 40})
+    art = b.post("/api/articles", json={"url": ARTICLE_URL, "provider": "openai"}).json()["article"]
 
     worker.process(worker.claim("test"), voice=SineVoice())
-    assert seen == ["sk-ant-api03-" + "b" * 40]
+    assert seen == [("openai", "sk-proj-" + "b" * 40), "gpt-6-luna"]
     detail = b.get(f"/api/articles/{art['id']}").json()
     assert detail["status"] == "failed"
-    assert "no network in tests" in detail["job"]["error"]
-    assert "sk-ant" not in str(detail)
+    assert detail["job"]["error"] == "OpenAI rejected the API key. Check it in Settings, then retry."
+    assert "sk-proj" not in str(detail)
 
     # A retry resumes: the page is not fetched again.
     monkeypatch.setattr(pipeline, "fetch", lambda url: pytest.fail("fetched twice"))
@@ -291,3 +350,45 @@ def test_stale_jobs_are_requeued(clean, monkeypatch):
         s.commit()
     assert worker.requeue_stale() == 1
     assert worker.claim("test") == job_id
+
+
+def test_migration_keeps_saved_anthropic_keys(service):
+    """Someone who saved a key before other providers existed keeps it."""
+    from pathlib import Path as P
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    import bookit.service as pkg
+    from bookit.service import crypto, db
+    from bookit.service.db import Job, ProviderKey
+
+    cfg = Config()
+    cfg.set_main_option("script_location", str(P(pkg.__file__).parent / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", DB_URL)
+    user, article = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+    with db.engine().begin() as conn:
+        conn.exec_driver_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+    try:
+        command.upgrade(cfg, "0001")
+        with db.engine().begin() as conn:
+            conn.execute(text("INSERT INTO users (id, email, anthropic_key_enc, anthropic_key_hint) VALUES (:u, 'a@b.c', :k, 'cret')"),
+                         {"u": user, "k": crypto.encrypt("sk-ant-secret", user, "anthropic")})
+            conn.execute(text("INSERT INTO articles (id, url, status, submitted_by, offline, title, author, site_name, published, blurb, tags, chapters, models, cost_usd)"
+                              " VALUES (:a, 'u', 'queued', :u, false, '', '', '', '', '', '[]', '[]', '[]', 0)"), {"a": article, "u": user})
+            for job, offline in (("3" * 8, "false"), ("4" * 8, "true")):
+                conn.execute(text("INSERT INTO jobs (id, article_id, user_id, status, options, log, cost_usd, attempts)"
+                                  " VALUES (:j, :a, :u, 'queued', cast(:o as jsonb), '[]', 0, 0)"),
+                             {"j": f"{job}-3333-3333-3333-333333333333", "a": article, "u": user, "o": '{"offline": %s}' % offline})
+        command.upgrade(cfg, "head")
+        with db.session() as s:
+            row = s.query(ProviderKey).one()
+            assert (row.provider, row.hint) == ("anthropic", "cret")
+            assert crypto.decrypt(row.key_enc, user, "anthropic") == "sk-ant-secret"
+            assert sorted(j.options.get("provider", "") for j in s.query(Job)) == ["", "anthropic"]
+        command.downgrade(cfg, "0001")
+        with db.engine().begin() as conn:
+            assert conn.execute(text("SELECT anthropic_key_hint FROM users")).scalar() == "cret"
+    finally:
+        command.upgrade(cfg, "head")

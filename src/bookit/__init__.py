@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from .pipeline import STAGES, NotAnArticle, Options, run
+from .providers import DEFAULT_PROVIDER, PROVIDERS
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -15,6 +16,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--url", help="the article's URL, when SOURCE is a saved file")
     p.add_argument("--work", type=Path, default=Path("work"), help="where per-article work directories go (default: ./work)")
     p.add_argument("--offline", action="store_true", help="no AI: read prose as is and announce code and tables")
+    p.add_argument("--provider", choices=list(PROVIDERS), default=DEFAULT_PROVIDER, help=f"which AI provider rewrites the article, using its API key from the environment (default: {DEFAULT_PROVIDER})")
     p.add_argument("--config", type=Path, help="model routing config (default: the built-in default_config.toml)")
     p.add_argument("--tts", choices=["local", "http"], default="local", help="local Kokoro on this machine, or an OpenAI-compatible speech server")
     p.add_argument("--tts-url", default="http://localhost:8880", help="speech server base URL for --tts http (Kokoro-FastAPI default)")
@@ -47,6 +49,7 @@ def main(argv: list[str] | None = None) -> None:
                 work_root=args.work,
                 url=args.url,
                 offline=args.offline,
+                provider=args.provider,
                 config_path=args.config,
                 voice=voice,
                 redo=args.redo,

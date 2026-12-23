@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router";
-import { api, audioUrl, formatDuration, STAGE_LABELS, STAGES, type ArticleDetail, type Job } from "../api";
+import { api, audioUrl, formatDuration, modelName, STAGE_LABELS, STAGES, type ArticleDetail, type Job } from "../api";
 import { Cover } from "../Cover";
 import { ChapterList, PlayIcon, usePlayer } from "../player";
 
@@ -23,7 +23,7 @@ function ArticleView({ a }: { a: ArticleDetail }) {
   const player = usePlayer();
   const isCurrent = player.article?.id === a.id;
   const retry = useMutation({
-    mutationFn: (offline?: boolean) => api.retry(a.id, offline),
+    mutationFn: (how: Retry) => api.retry(a.id, how),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["article", a.id] });
       qc.invalidateQueries({ queryKey: ["articles"] });
@@ -57,7 +57,7 @@ function ArticleView({ a }: { a: ArticleDetail }) {
                 {" · "}
                 {formatDuration(a.duration_seconds)}
                 {" · "}
-                {a.offline ? "read without AI" : `rewritten by ${a.models.map(modelName).join(" and ") || "Claude"}`}
+                {a.offline ? "read without AI" : `rewritten by ${a.models.map(modelName).join(" and ") || "AI"}`}
               </>
             )}
           </p>
@@ -87,7 +87,7 @@ function ArticleView({ a }: { a: ArticleDetail }) {
       </div>
 
       {a.status !== "ready" && a.job && (
-        <Progress job={a.job} status={a.status} onRetry={(offline) => retry.mutate(offline)} retrying={retry.isPending} retryError={retry.error?.message} />
+        <Progress job={a.job} status={a.status} onRetry={(how) => retry.mutate(how)} retrying={retry.isPending} retryError={retry.error?.message} />
       )}
 
       {a.status === "ready" && a.chapters.length > 0 && (
@@ -114,13 +114,15 @@ function ArticleView({ a }: { a: ArticleDetail }) {
   );
 }
 
-function modelName(m: string): string {
-  return m.replace(/^claude-/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/^\w/, (c) => c.toUpperCase());
-}
+type Retry = { offline?: boolean; provider?: string };
 
-function Progress({ job, status, onRetry, retrying, retryError }: { job: Job; status: string; onRetry: (offline?: boolean) => void; retrying: boolean; retryError?: string }) {
+function Progress({ job, status, onRetry, retrying, retryError }: { job: Job; status: string; onRetry: (how: Retry) => void; retrying: boolean; retryError?: string }) {
   const current = job.stage ? STAGES.indexOf(job.stage) : -1;
   const failed = status === "failed";
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me, enabled: failed });
+  const usable = me.data?.providers.filter((p) => p.has_key) ?? [];
+  const last = usable.find((p) => p.id === job.provider);
+  const others = usable.filter((p) => p !== last);
   return (
     <section className="space-y-4 rounded-xl bg-white/[0.03] p-4">
       {status === "queued" && <p className="text-sm text-stone-300">Waiting for the worker…</p>}
@@ -141,11 +143,16 @@ function Progress({ job, status, onRetry, retrying, retryError }: { job: Job; st
       {failed && job.error && <p className="rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-300">{job.error}</p>}
       {failed && (
         <div className="flex flex-wrap gap-2">
-          <button onClick={() => onRetry()} disabled={retrying} className="rounded-full bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950 hover:bg-amber-400 disabled:opacity-60">
+          <button onClick={() => onRetry({ provider: last?.id })} disabled={retrying} className="rounded-full bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950 hover:bg-amber-400 disabled:opacity-60">
             Try again
           </button>
+          {!job.offline && others.map((p) => (
+            <button key={p.id} onClick={() => onRetry({ provider: p.id })} disabled={retrying} className="rounded-full border border-white/10 px-4 py-2 text-sm hover:bg-white/5">
+              Try again with {p.label}
+            </button>
+          ))}
           {!job.offline && (
-            <button onClick={() => onRetry(true)} disabled={retrying} className="rounded-full border border-white/10 px-4 py-2 text-sm hover:bg-white/5">
+            <button onClick={() => onRetry({ offline: true })} disabled={retrying} className="rounded-full border border-white/10 px-4 py-2 text-sm hover:bg-white/5">
               Try again without AI
             </button>
           )}

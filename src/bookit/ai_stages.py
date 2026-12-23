@@ -114,17 +114,11 @@ Write one to three plain sentences that give the listener what the image adds to
 
 
 def describe_image(router: Router, block: Block, context: str) -> str | None:
-    content = [
-        {"type": "image", "source": {"type": "url", "url": block.src}},
-        {
-            "type": "text",
-            "text": (
-                f"<image_context>\nAlt text: {block.alt or 'none'}\nCaption: {block.caption or 'none'}\n"
-                f"Nearby text: {context[:1200]}\n</image_context>"
-            ),
-        },
-    ]
-    text, _ = router.complete("describe_image", IMAGE_SYSTEM, content, note=block.src or "")
+    about = (
+        f"<image_context>\nAlt text: {block.alt or 'none'}\nCaption: {block.caption or 'none'}\n"
+        f"Nearby text: {context[:1200]}\n</image_context>"
+    )
+    text, _ = router.complete("describe_image", IMAGE_SYSTEM, about, image_url=block.src, note=block.src or "")
     text = text.strip()
     return None if text == "DECORATIVE" else text
 
@@ -179,12 +173,8 @@ def adapt_chapter(
     # chapter of this article, so they form the cached prefix.
     outline = "\n".join(f"{i}. {t}" for i, t in enumerate(titles))
     system = [
-        {"type": "text", "text": ADAPT_SYSTEM},
-        {
-            "type": "text",
-            "text": f"<article>\nTitle: {meta.title}\nAuthor: {meta.author or 'unknown'}\nChapters:\n{outline}\n</article>",
-            "cache_control": {"type": "ephemeral"},
-        },
+        ADAPT_SYSTEM,
+        f"<article>\nTitle: {meta.title}\nAuthor: {meta.author or 'unknown'}\nChapters:\n{outline}\n</article>",
     ]
     body = render(chapter.blocks, image_descriptions)
     user = (
