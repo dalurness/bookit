@@ -90,13 +90,13 @@ Each stage saves its output in the work directory and is skipped next time, so
 a prompt change re-runs only what it affects.
 
 1. **fetch**: plain HTTP. Refuses private and cluster addresses on every redirect hop.
-2. **extract**: pages with `<article>` or `<main>` are walked directly; others go through trafilatura. Hidden tooltips, code line numbers and interactive controls are removed first.
+2. **extract**: pages with `<article>` or `<main>` are walked directly; others go through trafilatura. Hidden tooltips and code line numbers are removed first. Interactive widgets (demos, simulators, step-throughs) are marked, so the rewrite turns them into a spoken walkthrough instead of reading their buttons and labels.
 3. **chapters**: split at the shallowest heading level used more than once; long runs without headings are cut into parts.
 4. **triage** (Haiku 5.5): is it an article, which chapters to skip (quizzes, cheat sheets), which are dense.
 5. **images** (Haiku 5.5 vision): one to three spoken sentences per informative image.
 6. **adapt**: the listening rewrite, one call per chapter. Plain chapters go to Haiku 5.5, chapters with code or tables to Sonnet 5.5. A rewrite that comes back more than 15% shorter than the chapter's prose is retried on the next model up.
 7. **listing** (Haiku 5.5): library blurb and tags.
-8. **speech**: deterministic clean-up (URLs, abbreviations, symbols), then Kokoro, paragraph by paragraph with pauses.
+8. **speech**: deterministic clean-up (URLs, abbreviations, symbols, and a fixed pronunciation list in `speech.py` so names like kubectl always sound the same), then Kokoro, paragraph by paragraph with pauses.
 9. **package**: ffmpeg joins everything into one AAC `.m4a` with chapter markers, loudness normalized, cover embedded.
 
 Model routing, effort levels, prices and the per-article budget (default $1)

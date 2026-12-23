@@ -26,6 +26,20 @@ _REPLACEMENTS = [
 ]
 
 
+# Fixed pronunciations, applied to every chapter so a name always sounds the
+# same. The rewrite keeps these names spelled as written and leaves saying
+# them to this list.
+PRONUNCIATIONS: dict[str, str] = {
+    "kubectl": "kube control",
+    "kubeadm": "kube admin",
+    "etcd": "et see dee",
+    "nginx": "engine x",
+    "PostgreSQL": "postgres Q L",
+}
+_PRONOUNCE = re.compile(r"\b(" + "|".join(map(re.escape, PRONUNCIATIONS)) + r")\b", re.I)
+_PRONOUNCED = {k.lower(): v for k, v in PRONUNCIATIONS.items()}
+
+
 def _url_words(m: re.Match[str]) -> str:
     host = urlsplit(m.group(0)).hostname or "the web"
     return "a link to " + host.removeprefix("www.")
@@ -33,6 +47,7 @@ def _url_words(m: re.Match[str]) -> str:
 
 def normalize(text: str) -> str:
     text = _URL.sub(_url_words, text)
+    text = _PRONOUNCE.sub(lambda m: _PRONOUNCED[m.group(1).lower()], text)
     for pattern, repl in _REPLACEMENTS:
         text = pattern.sub(repl, text)
     return text.strip()
