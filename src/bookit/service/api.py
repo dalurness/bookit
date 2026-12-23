@@ -11,10 +11,10 @@ import logging
 import shutil
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
-from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Query, Response
+from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field
@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from ..fetch import FetchError, normalize_url
 from ..llm import TIERS, load_config
 from ..providers import PROVIDERS, provider_of_key
-from . import auth, crypto, scans
+from . import auth, crypto, scans, store
 from .db import Article, Job, ListeningProgress, ProviderKey, User, get_db, now
 from .keys import check_key, default_provider, saved_keys
 from .settings import get_settings
@@ -583,34 +583,24 @@ def delete_article(article_id: uuid.UUID, user: Me, db: DB) -> None:
     if others:
         raise HTTPException(409, "Someone else has this in their library, so it can't be deleted. "
                                  "You can still remove it from yours.")
+    store.delete(a.id)
     shutil.rmtree(get_settings().work_root / str(a.id), ignore_errors=True)
     db.delete(a)
     db.commit()
 
 
-def _article_file(a: Article, name: str | None) -> Path:
-    if not name:
-        raise HTTPException(404, "Not available.")
-    path = get_settings().work_root / str(a.id) / name
-    if not path.is_file():
-        raise HTTPException(404, "Not available.")
-    return path
-
-
 @app.get("/api/articles/{article_id}/audio")
-def audio(article_id: uuid.UUID, user: Me, db: DB) -> FileResponse:
+def audio(request: Request, article_id: uuid.UUID, user: Me, db: DB) -> Response:
     a = _get_article(db, article_id, user)
-    path = _article_file(a, a.audio_file if a.status == "ready" else None)
     name = "".join(c for c in (a.title or "article") if c.isalnum() or c in " -_")[:80].strip() or "article"
-    # FileResponse answers Range requests, which Safari needs to seek.
-    return FileResponse(path, media_type="audio/mp4", filename=f"{name}.m4a", content_disposition_type="inline")
+    return store.serve(request, a.id, a.audio_file if a.status == "ready" else None,
+                       {"Content-Disposition": f"inline; filename*=UTF-8''{quote(name)}.m4a"})
 
 
 @app.get("/api/articles/{article_id}/cover")
-def cover(article_id: uuid.UUID, user: Me, db: DB) -> FileResponse:
+def cover(request: Request, article_id: uuid.UUID, user: Me, db: DB) -> Response:
     a = _get_article(db, article_id, user)
-    path = _article_file(a, a.cover_file)
-    return FileResponse(path, headers={"Cache-Control": "private, max-age=86400"})
+    return store.serve(request, a.id, a.cover_file, {"Cache-Control": "private, max-age=86400"})
 
 
 class ProgressBody(BaseModel):

@@ -518,3 +518,77 @@ def test_sign_in_emails_are_limited(clean, monkeypatch):
     few = dataclasses.replace(auth.get_settings(), login_emails_per_hour=5)
     monkeypatch.setattr(auth, "get_settings", lambda: few)
     assert [ask("c@example.com"), ask("d@example.com")] == [200, 429]
+
+
+@pytest.fixture
+def bucket(clean, monkeypatch):
+    """The service with finished files kept in a real S3-compatible bucket."""
+    import dataclasses
+
+    from bookit.service import api, scans, settings, store, worker
+
+    if not os.environ.get("BOOKIT_TEST_S3_ENDPOINT"):
+        pytest.skip("set BOOKIT_TEST_S3_* to run the bucket test")
+    with_bucket = dataclasses.replace(settings.get_settings(), **{
+        f"s3_{k}": os.environ[f"BOOKIT_TEST_S3_{k.upper()}"] for k in ("endpoint", "bucket", "access_key", "secret_key")
+    })
+    for module in (api, scans, store, worker):
+        monkeypatch.setattr(module, "get_settings", lambda: with_bucket)
+    store._client.cache_clear()
+    yield with_bucket
+    store._client.cache_clear()
+
+
+def test_finished_files_live_in_the_bucket(bucket, monkeypatch):
+    from bookit import pipeline
+    from bookit.service import store, worker
+
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 5000
+    monkeypatch.setattr(pipeline, "fetch", lambda url: (url, FIXTURE))
+    real_download = pipeline._download_cover
+
+    def cover(url, work, log):
+        real_download(url, work, log)
+        (work / "cover.png").write_bytes(png)
+        return None  # not a real picture, so keep it out of the audio file
+
+    monkeypatch.setattr(pipeline, "_download_cover", cover)
+    a = sign_in("a@example.com")
+    art = a.post("/api/articles", json={"url": ARTICLE_URL, "offline": True}).json()["article"]
+    worker.process(worker.claim("test"), voice=SineVoice())
+    detail = a.get(f"/api/articles/{art['id']}").json()
+    assert detail["status"] == "ready", detail["job"]
+
+    work = bucket.work_root / art["id"]
+    assert not list(work.glob("*.m4a")) and not (work / "audio").exists()
+
+    url = f"/api/articles/{art['id']}/audio"
+    whole = a.get(url)
+    size = len(whole.content)
+    assert whole.status_code == 200 and whole.headers["content-type"] == "audio/mp4" and b"ftyp" in whole.content[:12]
+    assert whole.headers["accept-ranges"] == "bytes" and int(whole.headers["content-length"]) == size
+    part = a.get(url, headers={"Range": "bytes=100-199"})
+    assert part.status_code == 206 and part.content == whole.content[100:200]
+    assert part.headers["content-range"] == f"bytes 100-199/{size}"
+    assert a.get(url, headers={"Range": "bytes=-50"}).content == whole.content[-50:]
+    assert a.get(url, headers={"Range": f"bytes={size}-"}).status_code == 416
+    assert a.get(f"/api/articles/{art['id']}/cover").content == png
+
+    # Files from before the bucket was set up still play from disk.
+    store.delete(art["id"])
+    assert a.get(url).status_code == 404
+    (work / a_file(art["id"])).write_bytes(whole.content)
+    assert a.get(url).content == whole.content
+
+    # Deleting the article empties its part of the bucket.
+    store.keep(art["id"], work / a_file(art["id"]))
+    assert a.delete(f"/api/articles/{art['id']}").status_code == 204
+    left = store._client().list_objects_v2(Bucket=bucket.s3_bucket, Prefix=f"articles/{art['id']}/")
+    assert left["KeyCount"] == 0
+
+
+def a_file(article_id: str) -> str:
+    from bookit.service import db
+
+    with db.session() as s:
+        return s.get(db.Article, article_id).audio_file
