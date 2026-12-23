@@ -25,10 +25,11 @@ from sqlalchemy.orm import Session
 from ..fetch import FetchError, normalize_url
 from ..llm import TIERS, load_config
 from ..providers import PROVIDERS, provider_of_key
-from . import auth, crypto
+from . import auth, crypto, scans
 from .db import Article, Job, ListeningProgress, ProviderKey, User, get_db, now
 from .keys import check_key, default_provider, saved_keys
 from .settings import get_settings
+from .versions import WORKING, credits, find_versions, versions_out, worth_showing
 
 log = logging.getLogger("bookit.api")
 
@@ -92,6 +93,7 @@ def me(user: Me, db: DB) -> dict[str, Any]:
     models = load_config(s.config_path)["providers"]
     return {
         "email": user.email,
+        "name": user.name,
         "providers": [
             {
                 "id": p.id,
@@ -109,6 +111,17 @@ def me(user: Me, db: DB) -> dict[str, Any]:
         "submitted_today": _submitted_today(db, user),
         "daily_limit": s.daily_limit,
     }
+
+
+class NameBody(BaseModel):
+    name: str = Field(max_length=40)
+
+
+@app.put("/api/me/name", status_code=204)
+def save_name(body: NameBody, user: Me, db: DB) -> None:
+    """The name others see on audiobooks this user helped make. Empty: none."""
+    user.name = " ".join(body.name.split()) or None
+    db.commit()
 
 
 class KeyBody(BaseModel):
@@ -160,22 +173,27 @@ def _latest_job(db: Session, article_id: uuid.UUID) -> Job | None:
 def _job_out(job: Job | None, user: User) -> dict[str, Any] | None:
     if job is None:
         return None
+    mine = job.user_id == user.id
     return {
         "id": str(job.id),
         "status": job.status,
         "stage": job.stage,
-        "error": job.error,
+        "progress": job.progress,
+        "stopping": job.cancel_requested and job.status == "running",
+        "error": job.error if mine else None,  # may be about their key or their account
+        "expected_usd": job.options.get("expected_usd"),
+        "max_usd": job.options.get("max_usd"),
         "cost_usd": round(job.cost_usd, 4),
-        "mine": job.user_id == user.id,
+        "mine": mine,
         "offline": bool(job.options.get("offline")),
         "provider": job.options.get("provider"),
-        "log": job.log[-30:],
+        "log": job.log[-30:] if mine else [],
         "created_at": job.created_at,
         "finished_at": job.finished_at,
     }
 
 
-def _article_out(a: Article, user: User, progress: ListeningProgress | None = None, listeners: int = 0) -> dict[str, Any]:
+def _article_out(a: Article, user: User, progress: ListeningProgress | None = None, listeners: int = 0, versions: int = 1) -> dict[str, Any]:
     return {
         "id": str(a.id),
         "url": a.final_url or a.url,
@@ -200,6 +218,10 @@ def _article_out(a: Article, user: User, progress: ListeningProgress | None = No
         "listened_at": progress.position_at if progress and progress.listened else None,
         "in_library": progress is not None and progress.saved_at is not None,
         "listeners": listeners,
+        "words": a.words,
+        "chapters_done": a.chapters_done,
+        "chapters_total": a.chapters_total,
+        "versions": versions,
     }
 
 
@@ -210,12 +232,31 @@ LISTENED_SECONDS = 30
 
 
 def _listener_counts():
-    """How many different people have listened to each article."""
+    """How many different people have listened to each page, in any version."""
     p = ListeningProgress
     return (
-        select(p.article_id, func.count().label("listeners"))
-        .where(p.listened)
-        .group_by(p.article_id)
+        select(Article.url, func.count(p.user_id.distinct()).label("listeners"))
+        .join(p, p.article_id == Article.id)
+        .where(p.listened, Article.max_chapters.is_(None))
+        .group_by(Article.url)
+        .subquery()
+    )
+
+
+def _shown_versions(user: User):
+    """The one version of each page to list: the one the user has listened to,
+    else the newest, with any rewritten one ahead of one read without AI."""
+    p = ListeningProgress
+    mine_first = func.coalesce(p.listened, False).desc()
+    order = (mine_first, Article.offline, Article.created_at.desc())
+    return (
+        select(
+            Article.id,
+            func.row_number().over(partition_by=Article.url, order_by=order).label("place"),
+            func.count().over(partition_by=Article.url).label("versions"),
+        )
+        .outerjoin(p, and_(p.article_id == Article.id, p.user_id == user.id))
+        .where(Article.status == "ready", Article.max_chapters.is_(None))
         .subquery()
     )
 
@@ -231,14 +272,16 @@ def _my_row(db: Session, user: User, article_id: uuid.UUID) -> ListeningProgress
 def list_articles(
     user: Me,
     db: DB,
-    view: Literal["shared", "library", "history"] = "shared",
+    view: Literal["shared", "library", "history", "unfinished"] = "shared",
     q: Annotated[str, Query(max_length=200)] = "",
     sort: Literal["recent", "popular"] = "recent",
     limit: Annotated[int, Query(ge=1, le=500)] = 500,
 ) -> list[dict[str, Any]]:
-    """Articles in one of three views.
+    """Articles in one of four views.
 
-    `shared`: every finished article, for everyone. `library`: the user's own
+    `shared`: every finished article, for everyone, one version of each.
+    `unfinished`: work someone stopped or that failed, which anyone can
+    continue, unless the page has a finished version. `library`: the user's own
     library, with their quick tests and articles still in progress or failed.
     `history`: what they have listened to, latest first.
 
@@ -247,14 +290,20 @@ def list_articles(
     """
     counts = _listener_counts()
     listeners = func.coalesce(counts.c.listeners, 0)
+    shown = _shown_versions(user)
     stmt = (
-        select(Article, ListeningProgress, listeners)
-        .outerjoin(counts, counts.c.article_id == Article.id)
+        select(Article, ListeningProgress, listeners, func.coalesce(shown.c.versions, 1))
+        .outerjoin(counts, counts.c.url == Article.url)
+        .outerjoin(shown, shown.c.id == Article.id)
         .outerjoin(ListeningProgress, and_(ListeningProgress.article_id == Article.id,
                                            ListeningProgress.user_id == user.id))
     )
     if view == "shared":
-        stmt = stmt.where(Article.status == "ready", Article.max_chapters.is_(None))
+        stmt = stmt.where(shown.c.place == 1)
+    elif view == "unfinished":
+        finished = select(Article.url).where(Article.status == "ready", Article.max_chapters.is_(None))
+        stmt = stmt.where(worth_showing(), Article.status.in_(("stopped", "failed")), ~Article.offline,
+                          Article.url.not_in(finished))
     elif view == "library":
         unshared = or_(Article.status != "ready", Article.max_chapters.is_not(None))
         stmt = stmt.where(or_(ListeningProgress.saved_at.is_not(None),
@@ -278,7 +327,64 @@ def list_articles(
     elif view == "history":
         stmt = stmt.order_by(ListeningProgress.position_at.desc())
     rows = db.execute(stmt.order_by(Article.created_at.desc()).limit(limit)).all()
-    return [_article_out(a, user, p, n) for a, p, n in rows]
+    return [_article_out(a, user, p, n, v) for a, p, n, v in rows]
+
+
+class ScanBody(BaseModel):
+    url: str = Field(max_length=4000)
+
+
+# Less than this usually means a login wall, or a page built by JavaScript.
+FEW_WORDS = 150
+
+
+def _scan_out(db: Session, user: User, scan_id: uuid.UUID, max_chapters: int | None = None) -> dict[str, Any]:
+    work = scans.scan_dir(user, scan_id)
+    facts = scans.read_facts(work)
+    if facts is None:
+        raise HTTPException(404, "That scan has expired. Scan the link again.")
+    limit = get_settings().max_words
+    stats = [c.stats for c in facts.chapters]
+    out = {
+        "id": str(scan_id),
+        "url": facts.url,
+        "title": facts.meta.title or facts.url,
+        "author": facts.meta.author,
+        "site_name": facts.meta.site_name,
+        "words": facts.words,
+        "chapters": len(facts.chapters),
+        "code_blocks": sum(s.code_blocks for s in stats),
+        "tables": sum(s.tables for s in stats),
+        "images": sum(s.images for s in stats),
+        "demos": sum(s.interactive for s in stats),
+        "few_words": facts.words < FEW_WORDS,
+        "max_words": limit if facts.words > limit else None,  # set: too long to narrate
+        "estimate": scans.estimate_work(db, work, list(saved_keys(db, user)), max_chapters, facts),
+        "versions": versions_out(db, find_versions(db, scans.scan_urls(work, facts), user), user, facts.content_hash),
+    }
+    db.commit()  # hashes filled in for older versions
+    return out
+
+
+@app.post("/api/scans")
+def scan(body: ScanBody, user: Me, db: DB) -> dict[str, Any]:
+    """Measure an article without spending anything: its size, what each of the
+    user's providers would cost, and the versions that already exist."""
+    try:
+        scan_id = scans.scan(user, normalize_url(body.url))
+    except (FetchError, scans.ScanError) as e:
+        raise HTTPException(422, str(e))
+    return _scan_out(db, user, scan_id)
+
+
+@app.get("/api/scans/{scan_id}")
+def get_scan(
+    scan_id: uuid.UUID, user: Me, db: DB, max_chapters: Annotated[int | None, Query(ge=1, le=200)] = None
+) -> dict[str, Any]:
+    return _scan_out(db, user, scan_id, max_chapters)
+
+
+Limit = Annotated[float | None, Field(gt=0, le=50)]
 
 
 class SubmitBody(BaseModel):
@@ -286,6 +392,9 @@ class SubmitBody(BaseModel):
     offline: bool = False  # no AI: read prose as is, announce code and tables
     provider: str | None = None  # None: the one used last
     max_chapters: int | None = Field(default=None, ge=1, le=200)  # for quick tests
+    scan_id: uuid.UUID | None = None  # narrate the text that was scanned
+    max_usd: Limit = None  # stop once this much is spent; None: the server's default
+    new_version: bool = False  # make another one even if the page has been narrated
 
 
 def _choose_provider(db: Session, user: User, wanted: str | None) -> str:
@@ -300,13 +409,18 @@ def _choose_provider(db: Session, user: User, wanted: str | None) -> str:
     return provider
 
 
-def _queue_job(db: Session, article: Article, user: User, offline: bool, provider: str | None) -> Job:
+def _queue_job(db: Session, article: Article, user: User, offline: bool, provider: str | None, max_usd: float | None) -> Job:
     s = get_settings()
     if _submitted_today(db, user) >= s.daily_limit:
         raise HTTPException(429, f"You've hit today's limit of {s.daily_limit} articles.")
     options: dict[str, Any] = {"offline": offline, "max_chapters": article.max_chapters}
     if not offline:
-        options["provider"] = _choose_provider(db, user, provider)
+        provider = options["provider"] = _choose_provider(db, user, provider)
+        options["max_usd"] = max_usd or load_config(s.config_path)["budget"]["max_usd_per_article"]
+        left = scans.estimate_work(db, s.work_root / str(article.id), [provider], article.max_chapters)
+        if left:
+            options["estimate_usd"] = left["costs"][0]["raw_usd"]
+            options["expected_usd"] = left["costs"][0]["usd"]
     job = Job(article_id=article.id, user_id=user.id, options=options)
     article.status = "queued"
     article.offline = offline
@@ -314,14 +428,16 @@ def _queue_job(db: Session, article: Article, user: User, offline: bool, provide
     return job
 
 
-def _find_submitted(db: Session, body: SubmitBody, url: str, user: User) -> Article | None:
+def _find_submitted(db: Session, body: SubmitBody, urls: list[str], user: User) -> Article | None:
     """The article a submission would repeat, if there is one."""
-    same_url = select(Article).where(or_(Article.url == url, Article.final_url == url))
     if body.max_chapters is None:
-        return db.scalar(same_url.where(Article.max_chapters.is_(None)))
+        # Unfinished work is only picked up by a submission of the same kind.
+        return next((a for a in find_versions(db, urls, user)
+                     if a.status in ("ready", *WORKING) or a.offline == body.offline), None)
     # A quick test only repeats the same person's test with the same settings.
     provider = None if body.offline else _choose_provider(db, user, body.provider)
-    tests = db.scalars(same_url.where(
+    tests = db.scalars(select(Article).where(
+        or_(Article.url.in_(urls), Article.final_url.in_(urls)),
         Article.submitted_by == user.id, Article.max_chapters == body.max_chapters, Article.offline == body.offline))
     for a in tests:
         job = _latest_job(db, a.id)
@@ -336,31 +452,48 @@ def submit(body: SubmitBody, user: Me, db: DB) -> dict[str, Any]:
         url = normalize_url(body.url)
     except FetchError as e:
         raise HTTPException(422, str(e))
-    article = _find_submitted(db, body, url, user)
-    existing = article is not None and article.status in ("ready", "queued", "running")
+    urls, facts, scanned = [url], None, None
+    if body.scan_id is not None:
+        scanned = scans.scan_dir(user, body.scan_id)
+        facts = scans.read_facts(scanned)
+        if facts is None:
+            raise HTTPException(404, "That scan has expired. Scan the link again.")
+        urls = scans.scan_urls(scanned, facts)
+        if url not in urls:
+            raise HTTPException(422, "That scan is of a different link.")
+        if facts.words > get_settings().max_words:
+            raise HTTPException(422, f"This article has {facts.words:,} words; the limit is {get_settings().max_words:,}.")
+    # Two people adding the same link at once get one article, not two versions.
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtext(urls[-1]))))
+    article = None if body.new_version else _find_submitted(db, body, urls, user)
+    existing = article is not None and article.status in ("ready", *WORKING)
     if article is None:
-        article = Article(url=url, submitted_by=user.id, max_chapters=body.max_chapters)
+        # Versions are grouped by URL, so a new one takes the URL the others have.
+        others = find_versions(db, urls, user)
+        article = Article(url=others[0].url if others else url, submitted_by=user.id, max_chapters=body.max_chapters)
         db.add(article)
         db.flush()
     if not existing:
-        _queue_job(db, article, user, body.offline, body.provider)
+        work = get_settings().work_root / str(article.id)
+        if scanned and facts and not (work / "chapters.json").exists():
+            scans.copy_scan(scanned, work)
+            scans.record_facts(article, facts)
+        _queue_job(db, article, user, body.offline, body.provider, body.max_usd)
     mine = _my_row(db, user, article.id)
     mine.saved_at = mine.saved_at or now()
     db.commit()
     return {"article": _article_out(article, user, mine), "existing": existing}
 
 
-def _get_article(db: Session, article_id: uuid.UUID, user: User) -> Article:
-    """An article the user may see: their own, a finished shared one, or a
-    shared one still in progress that they also asked for."""
-    a = db.get(Article, article_id)
-    if a is not None and a.submitted_by != user.id:
-        if a.max_chapters is not None:
-            a = None
-        elif a.status != "ready":
-            mine = db.get(ListeningProgress, (user.id, a.id))
-            if mine is None or mine.saved_at is None:
-                a = None
+def _get_article(db: Session, article_id: uuid.UUID, user: User, lock: bool = False) -> Article:
+    """An article the user may see: their own, or a shared one that is in
+    their library, finished, being made, or has work someone could continue."""
+    saved = select(ListeningProgress.article_id).where(
+        ListeningProgress.user_id == user.id, ListeningProgress.saved_at.is_not(None))
+    stmt = select(Article).where(Article.id == article_id, or_(
+        Article.submitted_by == user.id, worth_showing(),
+        and_(Article.max_chapters.is_(None), Article.id.in_(saved))))
+    a = db.scalar(stmt.with_for_update() if lock else stmt)
     if a is None:
         raise HTTPException(404, "No such article.")
     return a
@@ -372,27 +505,62 @@ def get_article(article_id: uuid.UUID, user: Me, db: DB) -> dict[str, Any]:
     progress = db.get(ListeningProgress, (user.id, a.id))
     out = _article_out(a, user, progress)
     out["chapters"] = a.chapters
-    out["job"] = _job_out(_latest_job(db, a.id), user)
+    job = _latest_job(db, a.id)
+    out["job"] = _job_out(job, user)
+    if job is not None:
+        runner = db.get(User, job.user_id) if job.user_id else None
+        out["job"]["by"] = runner.name if runner else None
+    out["credits"] = credits(db, [a], user)[a.id]
+    versions = [] if a.max_chapters else [a, *(v for v in find_versions(db, [a.url], user) if v.id != a.id)]
+    out["all_versions"] = versions_out(db, versions, user)
+    out["remaining"] = None
+    if a.status in ("failed", "stopped"):
+        out["remaining"] = scans.estimate_work(
+            db, get_settings().work_root / str(a.id), list(saved_keys(db, user)), a.max_chapters)
+    db.commit()  # hashes filled in for older versions
     return out
 
 
 class RetryBody(BaseModel):
     offline: bool | None = None  # None: same as last time
     provider: str | None = None  # None: the one used last
+    max_usd: Limit = None
 
 
 @app.post("/api/articles/{article_id}/retry")
 def retry(article_id: uuid.UUID, user: Me, db: DB, body: RetryBody = Body(default_factory=RetryBody)) -> dict[str, Any]:
-    """Run a failed article again. Finished stages are kept, so it resumes."""
-    a = _get_article(db, article_id, user)
-    if a.status in ("queued", "running"):
+    """Continue a stopped or failed article, on the key of whoever asks.
+    Finished stages and chapters are kept."""
+    a = _get_article(db, article_id, user, lock=True)
+    if a.status in WORKING:
         raise HTTPException(409, "It's already in the queue.")
     if a.status == "ready":
         raise HTTPException(409, "It's already done.")
     offline = a.offline if body.offline is None else body.offline
-    _queue_job(db, a, user, offline, body.provider)
+    if offline and not a.offline and a.submitted_by != user.id:
+        raise HTTPException(403, "Only the person who added it can finish it without AI.")
+    _queue_job(db, a, user, offline, body.provider, body.max_usd)
+    mine = _my_row(db, user, a.id)
+    mine.saved_at = mine.saved_at or now()
     db.commit()
-    return _article_out(a, user)
+    return _article_out(a, user, mine)
+
+
+@app.post("/api/articles/{article_id}/cancel", status_code=204)
+def cancel(article_id: uuid.UUID, user: Me, db: DB) -> None:
+    """Stop the user's own run. What is finished is kept, so it can be continued."""
+    a = _get_article(db, article_id, user)
+    # Locking the job keeps a worker from claiming it in the meantime.
+    job = db.scalar(select(Job).where(Job.article_id == a.id, Job.status.in_(WORKING)).with_for_update())
+    if job is None:
+        raise HTTPException(409, "It isn't running.")
+    if job.user_id != user.id:
+        raise HTTPException(403, "Only the person running it can stop it.")
+    job.cancel_requested = True
+    if job.status == "queued":
+        job.status, job.finished_at = "stopped", now()
+        a.status = "stopped"
+    db.commit()
 
 
 @app.delete("/api/articles/{article_id}", status_code=204)
@@ -403,7 +571,12 @@ def delete_article(article_id: uuid.UUID, user: Me, db: DB) -> None:
     if a.submitted_by != user.id:
         raise HTTPException(403, "Only the person who added it can delete it.")
     if a.status == "running":
-        raise HTTPException(409, "Wait for it to finish or fail first.")
+        raise HTTPException(409, "Stop it first.")
+    helped = db.scalar(select(func.count()).select_from(Job).where(
+        Job.article_id == a.id, Job.user_id != user.id, Job.chapters_written > 0))
+    if helped:
+        raise HTTPException(409, "Someone else paid for part of this, so it can't be deleted. "
+                                 "You can still remove it from your library.")
     others = db.scalar(select(func.count()).select_from(ListeningProgress).where(
         ListeningProgress.article_id == a.id, ListeningProgress.user_id != user.id,
         ListeningProgress.saved_at.is_not(None)))

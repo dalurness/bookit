@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
-import { api, ApiError } from "../api";
+import { api, ApiError, type Article } from "../api";
 import { Empty, Grid, LibraryTabs, LoadError, SearchBox, SectionTitle } from "../lists";
 import { DownloadList } from "./Downloads";
 
@@ -43,7 +43,7 @@ export function LibraryPage() {
                 <Link to={`/a/${a.id}`} className="flex items-center gap-3 px-4 py-3 hover:bg-white/5">
                   <StatusDot status={a.status} />
                   <span className="min-w-0 flex-1 truncate text-sm">{a.title}</span>
-                  <span className="shrink-0 text-xs text-stone-400">{a.status === "failed" ? "Failed" : a.status === "queued" ? "Waiting" : "Working"}</span>
+                  <span className="shrink-0 text-xs text-stone-400">{stateLabel(a)}</span>
                 </Link>
               </li>
             ))}
@@ -80,7 +80,12 @@ export function LibraryPage() {
   );
 }
 
+function stateLabel(a: Article): string {
+  const chapters = a.chapters_total && a.chapters_done ? ` · ${a.chapters_done} of ${a.chapters_total} chapters` : "";
+  return { queued: "Waiting", running: "Working", failed: "Failed", stopped: "Stopped", ready: "" }[a.status] + chapters;
+}
+
 function StatusDot({ status }: { status: string }) {
-  const color = status === "failed" ? "bg-red-500" : status === "ready" ? "bg-emerald-500" : "bg-amber-500 animate-pulse";
+  const color = status === "failed" ? "bg-red-500" : status === "stopped" ? "bg-stone-500" : status === "ready" ? "bg-emerald-500" : "bg-amber-500 animate-pulse";
   return <span className={`h-2 w-2 shrink-0 rounded-full ${color}`} aria-hidden />;
 }

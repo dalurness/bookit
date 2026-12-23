@@ -13,7 +13,7 @@ import tomllib
 from dataclasses import dataclass, field, asdict
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -53,16 +53,28 @@ class Call:
     cache_write_tokens: int = 0
     usd: float = 0.0
     note: str = ""
+    by: str = ""  # the run that made the call
 
 
 @dataclass
 class Ledger:
     budget_usd: float
+    path: Path | None = None  # saved here after every call, so a stopped run still accounts for its spending
+    run_id: str = ""
     calls: list[Call] = field(default_factory=list)
 
     @property
     def spent(self) -> float:
         return sum(c.usd for c in self.calls)
+
+    def spent_by(self, run_id: str) -> float:
+        return sum(c.usd for c in self.calls if c.by == run_id)
+
+    def record(self, call: Call) -> None:
+        call.by = self.run_id
+        self.calls.append(call)
+        if self.path:
+            self.save(self.path)
 
     def check(self) -> None:
         if self.spent >= self.budget_usd:
@@ -79,12 +91,15 @@ class Ledger:
         return {"total_usd": round(self.spent, 6), "by_stage": by_stage, "calls": [asdict(c) for c in self.calls]}
 
     def save(self, path: Path) -> None:
-        path.write_text(json.dumps(self.summary(), indent=2))
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(self.summary(), indent=2))
+        tmp.replace(path)
 
 
 class Router:
     def __init__(
-        self, config: dict[str, Any], ledger: Ledger, provider: str = DEFAULT_PROVIDER, api_key: str | None = None
+        self, config: dict[str, Any], ledger: Ledger, provider: str = DEFAULT_PROVIDER, api_key: str | None = None,
+        before_call: Callable[[], None] = lambda: None,
     ):
         if provider not in config["providers"]:
             raise ValueError(f"no models configured for AI provider {provider!r}")
@@ -92,6 +107,7 @@ class Router:
         self.ledger = ledger
         self.provider = provider
         self.api_key = api_key  # None: the SDK reads the provider's environment variable
+        self.before_call = before_call
         self._adapter: providers.Adapter | None = None
 
     @property
@@ -128,6 +144,7 @@ class Router:
 
         A system prompt given as a list is one that later calls repeat, so it is cached.
         """
+        self.before_call()
         self.ledger.check()
         cfg = self.stage(stage)
         model = resolve_model(self.config, self.provider, model or cfg["model"])
@@ -153,7 +170,7 @@ class Router:
             note=note,
         )
         call.usd = self._cost(model, call) if reply.usd is None else reply.usd
-        self.ledger.calls.append(call)
+        self.ledger.record(call)
         return reply.text, model
 
     def _ollama(self, req: providers.Request) -> providers.Reply:

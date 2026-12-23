@@ -86,3 +86,4 @@ class AdaptedChapter(BaseModel):
     model: str
     source_prose_words: int
     words: int
+    by: str = ""  # the run that wrote it (see pipeline.Options.run_id)

@@ -5,8 +5,13 @@ export type Chapter = { title: string; start: number; end: number; sections: Sec
 export type LogEntry = { t: string; msg: string };
 export type Job = {
   id: string;
-  status: "queued" | "running" | "done" | "failed";
+  status: "queued" | "running" | "done" | "failed" | "stopped";
   stage: string | null;
+  progress: { done?: number; total?: number };
+  stopping: boolean;
+  expected_usd: number | null;
+  max_usd: number | null;
+  by: string | null;
   error: string | null;
   cost_usd: number;
   mine: boolean;
@@ -16,10 +21,11 @@ export type Job = {
   created_at: string;
   finished_at: string | null;
 };
+export type Status = "queued" | "running" | "ready" | "failed" | "stopped";
 export type Article = {
   id: string;
   url: string;
-  status: "queued" | "running" | "ready" | "failed";
+  status: Status;
   title: string;
   author: string;
   site_name: string;
@@ -40,8 +46,54 @@ export type Article = {
   in_library: boolean;
   audio_bytes: number | null;
   max_chapters: number | null; // a private quick test of the first chapters
+  words: number | null;
+  chapters_done: number;
+  chapters_total: number | null;
+  versions: number; // filled in by the list only
 };
-export type ArticleDetail = Article & { chapters: Chapter[]; job: Job | null };
+export type Credit = { name: string | null; me: boolean; chapters: number; provider: string | null };
+/** One narration of a page. Several can exist, each with its own audio. */
+export type Version = {
+  id: string;
+  status: Status;
+  created_at: string;
+  duration_seconds: number | null;
+  offline: boolean;
+  models: string[];
+  cost_usd: number;
+  words: number | null;
+  chapters_done: number;
+  chapters_total: number | null;
+  same_text: boolean | null; // null: can't be told
+  credits: Credit[];
+};
+export type Cost = { provider: string; usd: number; high_usd: number; priced: boolean };
+export type Estimate = { chapters_total: number; chapters_done: number; audio_seconds: number; costs: Cost[] };
+export type Scan = {
+  id: string;
+  url: string;
+  title: string;
+  author: string;
+  site_name: string;
+  words: number;
+  chapters: number;
+  code_blocks: number;
+  tables: number;
+  images: number;
+  demos: number;
+  few_words: boolean;
+  max_words: number | null;
+  estimate: Estimate;
+  versions: Version[];
+};
+export type ArticleDetail = Article & {
+  chapters: Chapter[];
+  job: Job | null;
+  // Missing from downloads saved by an earlier version of the app.
+  credits?: Credit[];
+  all_versions?: Version[]; // this one first
+  remaining?: Estimate | null;
+};
 export type Provider = {
   id: string;
   label: string;
@@ -54,6 +106,7 @@ export type Provider = {
 };
 export type Me = {
   email: string;
+  name: string | null;
   providers: Provider[];
   default_provider: string | null;
   submitted_today: number;
@@ -97,14 +150,18 @@ export const api = {
   saveKey: (provider: string, key: string) =>
     request<{ saved: boolean; key_hint: string; warning: string | null }>("PUT", `/api/me/keys/${provider}`, { key }),
   deleteKey: (provider: string) => request<void>("DELETE", `/api/me/keys/${provider}`),
-  articles: (view: "shared" | "library" | "history", q = "") =>
+  articles: (view: "shared" | "library" | "history" | "unfinished", q = "") =>
     request<Article[]>("GET", `/api/articles?view=${view}&q=${encodeURIComponent(q)}`),
   popular: (limit: number) => request<Article[]>("GET", `/api/articles?sort=popular&limit=${limit}`),
   article: (id: string) => request<ArticleDetail>("GET", `/api/articles/${id}`),
-  submit: (url: string, offline: boolean, max_chapters: number | null, provider: string | null) =>
-    request<{ article: Article; existing: boolean }>("POST", "/api/articles", { url, offline, max_chapters, provider }),
-  retry: (id: string, how: { offline?: boolean; provider?: string } = {}) =>
+  scan: (url: string) => request<Scan>("POST", "/api/scans", { url }),
+  estimate: (scanId: string, max_chapters: number) => request<Scan>("GET", `/api/scans/${scanId}?max_chapters=${max_chapters}`),
+  submit: (body: { url: string; scan_id: string; offline: boolean; provider: string | null; max_chapters: number | null; max_usd: number | null; new_version: boolean }) =>
+    request<{ article: Article; existing: boolean }>("POST", "/api/articles", body),
+  retry: (id: string, how: { offline?: boolean; provider?: string; max_usd?: number }) =>
     request<Article>("POST", `/api/articles/${id}/retry`, how),
+  cancel: (id: string) => request<void>("POST", `/api/articles/${id}/cancel`),
+  saveName: (name: string) => request<void>("PUT", "/api/me/name", { name }),
   remove: (id: string) => request<void>("DELETE", `/api/articles/${id}`),
   saveProgress: (id: string, place: { position_seconds: number; finished: boolean; at: string }) =>
     request<void>("PUT", `/api/articles/${id}/progress`, place),
@@ -126,6 +183,19 @@ export function modelName(m: string): string {
     .join(" ")
     .replace(/^GPT /, "GPT-");
 }
+
+export function formatUsd(usd: number): string {
+  if (usd > 0 && usd < 0.01) return "under $0.01";
+  return `$${usd.toFixed(2)}`;
+}
+
+/** A spending limit to suggest: a little over the high end of the estimate. */
+export function suggestedLimit(cost: Cost | undefined): number {
+  if (!cost?.priced) return 1;
+  return Math.min(50, Math.max(0.05, Math.ceil(cost.high_usd * 20) / 20));
+}
+
+export const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 export function formatDuration(seconds: number | null | undefined): string {
   if (!seconds && seconds !== 0) return "";
