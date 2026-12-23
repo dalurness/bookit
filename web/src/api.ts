@@ -36,6 +36,10 @@ export type Article = {
   position_seconds: number;
   finished: boolean;
   listeners: number; // filled in by the list only
+  listened_at: string | null; // null: not in the listening history
+  in_library: boolean;
+  audio_bytes: number | null;
+  max_chapters: number | null; // a private quick test of the first chapters
 };
 export type ArticleDetail = Article & { chapters: Chapter[]; job: Job | null };
 export type Provider = {
@@ -64,6 +68,8 @@ export class ApiError extends Error {
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
+    // Offline phones often hang rather than fail, so give up on reads.
+    signal: method === "GET" ? AbortSignal.timeout(8000) : undefined,
     method,
     credentials: "same-origin",
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
@@ -91,7 +97,8 @@ export const api = {
   saveKey: (provider: string, key: string) =>
     request<{ saved: boolean; key_hint: string; warning: string | null }>("PUT", `/api/me/keys/${provider}`, { key }),
   deleteKey: (provider: string) => request<void>("DELETE", `/api/me/keys/${provider}`),
-  articles: (q = "") => request<Article[]>("GET", `/api/articles${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  articles: (view: "shared" | "library" | "history", q = "") =>
+    request<Article[]>("GET", `/api/articles?view=${view}&q=${encodeURIComponent(q)}`),
   popular: (limit: number) => request<Article[]>("GET", `/api/articles?sort=popular&limit=${limit}`),
   article: (id: string) => request<ArticleDetail>("GET", `/api/articles/${id}`),
   submit: (url: string, offline: boolean, max_chapters: number | null, provider: string | null) =>
@@ -99,8 +106,10 @@ export const api = {
   retry: (id: string, how: { offline?: boolean; provider?: string } = {}) =>
     request<Article>("POST", `/api/articles/${id}/retry`, how),
   remove: (id: string) => request<void>("DELETE", `/api/articles/${id}`),
-  saveProgress: (id: string, position_seconds: number, finished = false) =>
-    request<void>("PUT", `/api/articles/${id}/progress`, { position_seconds, finished }),
+  saveProgress: (id: string, place: { position_seconds: number; finished: boolean; at: string }) =>
+    request<void>("PUT", `/api/articles/${id}/progress`, place),
+  updateMine: (id: string, change: { in_library?: boolean; finished?: boolean }) =>
+    request<void>("PATCH", `/api/articles/${id}/mine`, change),
 };
 
 export const audioUrl = (id: string) => `/api/articles/${id}/audio`;

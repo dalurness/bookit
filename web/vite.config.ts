@@ -25,9 +25,21 @@ export default defineConfig({
         ],
       },
       workbox: {
-        // The API (and audio) always goes to the network; offline downloads come later.
         navigateFallbackDenylist: [/^\/api\//],
-        runtimeCaching: [{ urlPattern: /^\/api\//, handler: "NetworkOnly" }],
+        // Audio and covers come from the downloads on this device when they are
+        // there (src/downloads.ts puts them there; nothing is added here).
+        // Everything else under /api goes to the network.
+        runtimeCaching: [
+          {
+            urlPattern: ({ url, sameOrigin }) => sameOrigin && !url.search && /^\/api\/articles\/[^/]+\/(audio|cover)$/.test(url.pathname),
+            handler: "CacheFirst",
+            options: {
+              cacheName: "bookit-downloads",
+              rangeRequests: true, // players seek with Range requests
+              plugins: [{ cacheWillUpdate: async () => null }],
+            },
+          },
+        ],
       },
     }),
   ],

@@ -2,13 +2,21 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { api, modelName, type Provider } from "../api";
+import { forgetDevice } from "../device";
+import { useDownloads } from "../downloads";
+import { syncPlaces } from "../progress";
 
 export function SettingsPage() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
+  const { saved } = useDownloads();
   const logout = useMutation({
-    mutationFn: api.logout,
+    mutationFn: async () => {
+      await syncPlaces();
+      await api.logout();
+      await forgetDevice();
+    },
     onSuccess: () => {
       qc.clear();
       navigate("/login");
@@ -36,9 +44,10 @@ export function SettingsPage() {
       <section className="space-y-3">
         <h2 className="text-lg font-semibold">Account</h2>
         <p className="text-sm text-stone-400">Signed in as <span className="text-stone-200">{me.data?.email}</span></p>
-        <button onClick={() => logout.mutate()} className="rounded-full border border-white/10 px-4 py-2 text-sm hover:bg-white/5">
+        <button onClick={() => (!saved.length || confirm("Signing out also deletes the downloads on this device. Sign out?")) && logout.mutate()} className="rounded-full border border-white/10 px-4 py-2 text-sm hover:bg-white/5">
           Sign out
         </button>
+        {logout.error && <p className="text-sm text-red-400">Couldn't sign out: {logout.error.message}</p>}
       </section>
     </div>
   );

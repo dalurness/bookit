@@ -18,12 +18,15 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     String,
     Text,
     create_engine,
+    false,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.engine import Engine
@@ -85,15 +88,23 @@ class AuthSession(Base):
 
 
 class Article(Base):
-    """One narrated article. A URL is narrated once and shared by every user."""
+    """One narrated article. A URL is narrated once and shared by every user.
+
+    Quick tests (max_chapters set) are the exception: they are private to
+    whoever ran them, and a URL can have any number of them.
+    """
 
     __tablename__ = "articles"
+    __table_args__ = (
+        Index("uq_articles_shared_url", "url", unique=True, postgresql_where=text("max_chapters IS NULL")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, default=uuid.uuid4)
-    url: Mapped[str] = mapped_column(Text, unique=True)  # normalized submitted URL
+    url: Mapped[str] = mapped_column(Text)  # normalized submitted URL
     status: Mapped[str] = mapped_column(String(16), default="queued")  # queued, running, ready, failed
     submitted_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     offline: Mapped[bool] = mapped_column(default=False)  # narrated without AI
+    max_chapters: Mapped[int | None] = mapped_column(Integer)  # a quick test of the first chapters
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=now)
 
@@ -138,12 +149,18 @@ class Job(Base):
 
 
 class ListeningProgress(Base):
+    """What one user has done with one article: their place in it, whether it
+    is marked read, and whether it is in their library."""
+
     __tablename__ = "listening_progress"
 
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     article_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("articles.id", ondelete="CASCADE"), primary_key=True)
     position_seconds: Mapped[float] = mapped_column(Float, default=0.0)
-    finished: Mapped[bool] = mapped_column(default=False)
+    position_at: Mapped[datetime | None]  # when that position was reached
+    finished: Mapped[bool] = mapped_column(default=False)  # read: played to the end, or marked by hand
+    listened: Mapped[bool] = mapped_column(default=False, server_default=false())  # long enough to count
+    saved_at: Mapped[datetime | None]  # in the user's library since; None: not in it
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=now)
 
 

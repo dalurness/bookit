@@ -9,9 +9,13 @@ import "./index.css";
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      retry: (count, err) => !(err instanceof ApiError && err.status < 500) && count < 2,
+      retry: (count, err) => navigator.onLine && err.name !== "TimeoutError" && !(err instanceof ApiError && err.status < 500) && count < 2,
       refetchOnWindowFocus: true,
+      // Run queries offline too, so pages can fall back to what is on this device.
+      networkMode: "always",
+      refetchOnReconnect: true,
     },
+    mutations: { networkMode: "always" },
   },
 });
 

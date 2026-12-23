@@ -1,14 +1,27 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useParams } from "react-router";
-import { api, audioUrl, formatDuration, modelName, STAGE_LABELS, STAGES, type ArticleDetail, type Job } from "../api";
+import { Link, useNavigate, useParams } from "react-router";
+import { api, ApiError, audioUrl, formatDuration, modelName, STAGE_LABELS, STAGES, type ArticleDetail, type Job } from "../api";
 import { Cover } from "../Cover";
-import { ChapterList, PlayIcon, usePlayer } from "../player";
+import { cancelDownload, download, downloadsSupported, formatBytes, removeDownload, savedArticle, updateSaved, useDownloads } from "../downloads";
+import { ChapterList, PlayIcon, resumePoint, usePlayer } from "../player";
+import { withLocalPlace, withUnsentPlace } from "../progress";
 
 export function ArticlePage() {
   const { id = "" } = useParams();
   const article = useQuery({
     queryKey: ["article", id],
-    queryFn: () => api.article(id),
+    queryFn: async () => {
+      try {
+        const a = withUnsentPlace(await api.article(id));
+        await updateSaved(a).catch(() => {});
+        return a;
+      } catch (e) {
+        // Offline, or the server is down: use the copy saved with the download.
+        const saved = e instanceof ApiError && e.status === 401 ? undefined : await savedArticle(id);
+        if (!saved) throw e;
+        return withLocalPlace(saved);
+      }
+    },
     refetchInterval: (q) => (q.state.data && ["queued", "running"].includes(q.state.data.status) ? 2000 : false),
   });
 
@@ -33,11 +46,20 @@ function ArticleView({ a }: { a: ArticleDetail }) {
     mutationFn: () => api.remove(a.id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["articles"] });
+      if (downloadsSupported) void removeDownload(a.id);
       navigate("/");
     },
   });
 
-  const resumeAt = !a.finished && a.position_seconds > 5 ? a.position_seconds : 0;
+  const mine = useMutation({
+    mutationFn: (change: { in_library?: boolean; finished?: boolean }) => api.updateMine(a.id, change),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["article", a.id] });
+      qc.invalidateQueries({ queryKey: ["articles"] });
+    },
+  });
+
+  const resumeAt = resumePoint(a);
 
   return (
     <div className="space-y-8">
@@ -78,10 +100,23 @@ function ArticleView({ a }: { a: ArticleDetail }) {
                 <PlayIcon playing={isCurrent && player.playing} className="h-5 w-5" />
                 {isCurrent && player.playing ? "Pause" : resumeAt && !isCurrent ? "Resume" : "Play"}
               </button>
-              <a href={audioUrl(a.id)} download className="rounded-full border border-white/10 px-4 py-2.5 text-sm hover:bg-white/5">
-                Download .m4a
-              </a>
+              <DownloadButton a={a} />
+              {!a.max_chapters && (
+                <button onClick={() => mine.mutate({ in_library: !a.in_library })} disabled={mine.isPending} className={SECONDARY}>
+                  {a.in_library ? "Remove from library" : "Add to library"}
+                </button>
+              )}
+              <button onClick={() => mine.mutate({ finished: !a.finished })} disabled={mine.isPending} className={SECONDARY}>
+                {a.finished ? "✓ Read · mark unread" : "Mark as read"}
+              </button>
             </div>
+          )}
+          {mine.error && <p className="text-sm text-red-400">Couldn't save that: {mine.error.message}</p>}
+          {a.max_chapters && (
+            <p className="text-sm text-stone-400">
+              Quick test of the first {a.max_chapters === 1 ? "chapter" : `${a.max_chapters} chapters`}, visible only to you.{" "}
+              <Link to={`/add?url=${encodeURIComponent(a.url)}`} className="underline hover:text-stone-200">Make the full audiobook</Link>
+            </p>
           )}
         </div>
       </div>
@@ -103,11 +138,12 @@ function ArticleView({ a }: { a: ArticleDetail }) {
         <div className="border-t border-white/5 pt-6 text-sm text-stone-500">
           {a.status === "ready" && !a.offline && <p className="mb-2">AI cost for this article: ${a.cost_usd.toFixed(4)}</p>}
           <button
-            onClick={() => confirm("Delete this audiobook for everyone?") && remove.mutate()}
+            onClick={() => confirm(a.max_chapters ? "Delete this quick test?" : "Delete this audiobook for everyone?") && remove.mutate()}
             className="text-red-400 hover:underline"
           >
             Delete
           </button>
+          {remove.error && <p className="mt-2 text-red-400">{remove.error.message}</p>}
         </div>
       )}
     </div>
@@ -115,6 +151,40 @@ function ArticleView({ a }: { a: ArticleDetail }) {
 }
 
 type Retry = { offline?: boolean; provider?: string };
+
+const SECONDARY = "rounded-full border border-white/10 px-4 py-2.5 text-sm hover:bg-white/5 disabled:opacity-60";
+
+function DownloadButton({ a }: { a: ArticleDetail }) {
+  const { saved, active, errors } = useDownloads();
+  const done = saved.find((d) => d.article.id === a.id);
+  const running = active[a.id];
+  if (!downloadsSupported) {
+    return <a href={audioUrl(a.id)} download className={SECONDARY}>Save .m4a file</a>;
+  }
+  if (running) {
+    const pct = running.total ? Math.floor((running.received / running.total) * 100) : null;
+    return (
+      <button onClick={() => cancelDownload(a.id)} className={SECONDARY}>
+        Downloading {pct === null ? formatBytes(running.received) : `${pct}%`} · cancel
+      </button>
+    );
+  }
+  if (done) {
+    return (
+      <button onClick={() => removeDownload(a.id)} className={SECONDARY}>
+        ↓ Downloaded · delete ({formatBytes(done.bytes)})
+      </button>
+    );
+  }
+  return (
+    <>
+      <button onClick={() => download(a)} className={SECONDARY}>
+        Download{a.audio_bytes ? ` (${formatBytes(a.audio_bytes)})` : ""}
+      </button>
+      {errors[a.id] && <p className="order-last w-full text-sm text-red-400">{errors[a.id]}</p>}
+    </>
+  );
+}
 
 function Progress({ job, status, onRetry, retrying, retryError }: { job: Job; status: string; onRetry: (how: Retry) => void; retrying: boolean; retryError?: string }) {
   const current = job.stage ? STAGES.indexOf(job.stage) : -1;
