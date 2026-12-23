@@ -140,6 +140,16 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   the first unfinished stage instead of paying for earlier ones again.
 - **Sharing**: a URL is narrated once and shared by everyone; adding a link
   that already exists opens the existing audiobook.
+- **Quick tests** (only the first chapters) are private to whoever ran them and
+  never stand in for the full article.
+- **Library and history**: each user's library holds what they added, saved or
+  listened to for 30 seconds. Removing an article from it keeps the listening
+  history, place and read mark. An article can't be deleted while it is in
+  someone else's library.
+- **Discovery**: the Discover page shows the most listened-to and the most
+  recently added articles. Popularity is the number of different people who
+  listened for at least 30 seconds. Search covers titles, topics, authors,
+  sites, blurbs and chapter names.
 - **Limits**: `BOOKIT_DAILY_LIMIT` articles per user per day (20) and
   `BOOKIT_MAX_WORDS` words per article (30,000), on top of the per-article
   dollar budget in the model config.
@@ -147,6 +157,10 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   sub-headings as jump points, 15/30 second skips, speed, sleep timer,
   lock-screen controls (Media Session), and listening position synced to the
   server.
+- **Offline**: audiobooks can be downloaded to the device (Cache storage) and
+  played without a connection; the place reached is synced later. The Downloads
+  page shows sizes and the browser's own estimate of the space allowed.
+  Browsers only allow this, and installing the app, over HTTPS or on localhost.
 
 Settings are `BOOKIT_*` environment variables; see
 [`settings.py`](src/bookit/service/settings.py). The ones that matter outside

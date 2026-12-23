@@ -187,7 +187,7 @@ def test_choosing_a_provider(clean, monkeypatch):
     client.delete("/api/me/keys/anthropic")
     first = worker.claim("test")
     worker.process(first, voice=SineVoice())
-    article = next(a for a in client.get("/api/articles").json() if a["url"].endswith("/1"))
+    article = next(a for a in client.get("/api/articles?view=library").json() if a["url"].endswith("/1"))
     assert "no Anthropic API key" in client.get(f"/api/articles/{article['id']}").json()["job"]["error"]
     # Trying again can move it to another provider.
     assert client.post(f"/api/articles/{article['id']}/retry", json={"provider": "openai"}).status_code == 200
@@ -217,6 +217,9 @@ def test_offline_article_end_to_end(clean, monkeypatch):
     assert b.get(f"/api/articles/{art['id']}").status_code == 404
     again = b.post("/api/articles", json={"url": ARTICLE_URL, "offline": True}).json()
     assert again["existing"] and again["article"]["id"] == art["id"]
+    # Having asked for it too, they can follow it while it runs.
+    assert b.get(f"/api/articles/{art['id']}").json()["status"] == "queued"
+    assert [x["id"] for x in b.get("/api/articles?view=library").json()] == [art["id"]]
 
     job_id = worker.claim("test")
     assert job_id is not None and worker.claim("test") is None
@@ -238,8 +241,163 @@ def test_offline_article_end_to_end(clean, monkeypatch):
     assert a.get(f"/api/articles/{art['id']}").json()["position_seconds"] == 0
 
     assert b.delete(f"/api/articles/{art['id']}").status_code == 403
+    assert a.delete(f"/api/articles/{art['id']}").status_code == 409  # still in b's library
+    assert b.patch(f"/api/articles/{art['id']}/mine", json={"in_library": False}).status_code == 204
     assert a.delete(f"/api/articles/{art['id']}").status_code == 204
     assert b.get("/api/articles").json() == []
+
+
+def test_search_and_popular(clean):
+    from datetime import timedelta
+
+    from bookit.service import db
+    from bookit.service.db import Article
+
+    clients = [sign_in(f"{n}@example.com") for n in "abc"]
+    a, b, c = clients
+    with db.session() as s:
+        def add(slug, days_ago, status="ready", **kw):
+            art = Article(url=f"https://example.com/{slug}", status=status,
+                          created_at=db.now() - timedelta(days=days_ago), **kw)
+            s.add(art)
+            s.flush()
+            return str(art.id)
+
+        pods = add("pods", 3, title="Pods Explained", tags=["kubernetes"],
+                   chapters=[{"title": "Scheduling", "start": 0, "end": 9,
+                              "sections": [{"title": "Node affinity", "start": 4}]}])
+        bread = add("bread", 2, title="Baking 100% rye", author="Jane Writer")
+        k8s = add("k8s", 1, title="Kubernetes history", blurb="Where pods came from")
+        add("hidden", 0, status="failed", title="Kubernetes, unfinished")
+        s.commit()
+
+    def ids(**params):
+        r = c.get("/api/articles", params=params)
+        assert r.status_code == 200
+        return [x["id"] for x in r.json()]
+
+    assert ids() == [k8s, bread, pods]
+    assert ids(sort="popular") == []
+
+    # Tags, chapter and sub-heading titles are searched, and title matches lead.
+    assert ids(q="kubernetes") == [k8s, pods]
+    assert ids(q="pods") == [pods, k8s]
+    assert ids(q="AFFINITY scheduling") == [pods]
+    assert ids(q="jane rye") == [bread]
+    assert ids(q="jane kubernetes") == []
+    assert ids(q="sections") == []  # a JSON key, not content
+    assert ids(q="100%") == [bread] and ids(q="_") == []
+
+    def listen(client, article, seconds, finished=False):
+        body = {"position_seconds": seconds, "finished": finished}
+        assert client.put(f"/api/articles/{article}/progress", json=body).status_code == 204
+
+    listen(a, pods, 40)
+    listen(b, pods, 5, finished=True)
+    listen(a, bread, 300)
+    listen(a, bread, 600)  # the same person counts once
+    listen(b, k8s, 2)  # pressed play and left
+    listen(b, pods, 0)  # starting again doesn't undo having listened
+    popular = c.get("/api/articles", params={"sort": "popular"}).json()
+    assert [(x["id"], x["listeners"]) for x in popular] == [(pods, 2), (bread, 1)]
+    assert ids(sort="popular", limit=1) == [pods]
+
+
+def test_quick_tests_are_private(clean, monkeypatch):
+    from bookit import pipeline
+    from bookit.service import worker
+
+    monkeypatch.setattr(pipeline, "fetch", lambda url: (url, FIXTURE))
+    a, b = sign_in("a@example.com"), sign_in("b@example.com")
+
+    def submit(client, **kw):
+        r = client.post("/api/articles", json={"url": ARTICLE_URL, "offline": True, **kw})
+        assert r.status_code == 200, r.text
+        return r.json()["article"]["id"], r.json()["existing"]
+
+    def ids(client, view):
+        return {x["id"] for x in client.get("/api/articles", params={"view": view}).json()}
+
+    quick, _ = submit(a, max_chapters=1)
+    worker.process(worker.claim("test"), voice=SineVoice())
+    detail = a.get(f"/api/articles/{quick}").json()
+    assert detail["status"] == "ready" and detail["max_chapters"] == 1
+
+    # Only its owner can find or open it.
+    assert ids(a, "library") == {quick} and ids(a, "shared") == ids(b, "shared") == set()
+    for path in ("", "/audio"):
+        assert b.get(f"/api/articles/{quick}{path}").status_code == 404
+    assert b.put(f"/api/articles/{quick}/progress", json={"position_seconds": 40}).status_code == 404
+
+    # It never stands in for the full article, or for a different test.
+    assert submit(a, max_chapters=1) == (quick, True)
+    other, existing = submit(a, max_chapters=2)
+    assert other != quick and not existing
+    theirs, existing = submit(b, max_chapters=1)
+    assert theirs != quick and not existing
+    full, existing = submit(b)
+    assert full not in (quick, other, theirs) and not existing
+    assert submit(a) == (full, True)
+    while job := worker.claim("test"):
+        worker.process(job, voice=SineVoice())
+    assert ids(a, "shared") == ids(b, "shared") == {full}
+    assert a.get(f"/api/articles/{full}").json()["max_chapters"] is None
+
+
+def test_library_history_and_read_marks(clean):
+    from datetime import timedelta
+
+    from bookit.service import db
+    from bookit.service.db import Article
+
+    client = sign_in("a@example.com")
+    with db.session() as s:
+        arts = [Article(url=f"https://example.com/{n}", status="ready", title=n) for n in ("one", "two", "three")]
+        s.add_all(arts)
+        s.commit()
+        one, two, three = (str(x.id) for x in arts)
+
+    def ids(view):
+        return [x["id"] for x in client.get("/api/articles", params={"view": view}).json()]
+
+    def get(article):
+        return client.get(f"/api/articles/{article}").json()
+
+    def progress(article, seconds, **kw):
+        body = {"position_seconds": seconds, **kw}
+        assert client.put(f"/api/articles/{article}/progress", json=body).status_code == 204
+
+    def mine(article, **kw):
+        assert client.patch(f"/api/articles/{article}/mine", json=kw).status_code == 204
+
+    assert ids("library") == ids("history") == []
+    mine(three, in_library=True)
+    progress(one, 5)  # a stray tap
+    assert ids("library") == [three] and ids("history") == []
+    progress(one, 45)
+    progress(two, 60)
+    assert ids("library") == [two, one, three] and ids("history") == [two, one]
+
+    # Taking it out sticks while listening goes on, and history keeps it.
+    mine(one, in_library=False)
+    progress(one, 90)
+    assert ids("library") == [two, three] and ids("history") == [one, two]
+
+    # Read marks stay until taken off by hand; marking read isn't listening.
+    mine(three, finished=True)
+    assert get(three)["finished"] and three not in ids("history")
+    progress(two, 100, finished=True)
+    progress(two, 10)
+    assert get(two)["finished"] and get(two)["position_seconds"] == 10
+    mine(two, finished=False)
+    assert not get(two)["finished"] and get(two)["position_seconds"] == 10
+
+    # A place reached offline and synced late doesn't replace a newer one.
+    progress(two, 77, at=(db.now() - timedelta(hours=1)).isoformat())
+    assert get(two)["position_seconds"] == 10
+    progress(two, 88, at=(db.now() + timedelta(hours=1)).isoformat())  # a fast clock
+    progress(two, 99)
+    assert get(two)["position_seconds"] == 99
 
 
 def test_worker_uses_the_submitters_key(clean, monkeypatch):
@@ -307,7 +465,7 @@ def test_migration_keeps_saved_anthropic_keys(service):
 
     import bookit.service as pkg
     from bookit.service import crypto, db
-    from bookit.service.db import Job, ProviderKey
+    from bookit.service.db import Article, Job, ListeningProgress, ProviderKey
 
     cfg = Config()
     cfg.set_main_option("script_location", str(P(pkg.__file__).parent / "migrations"))
@@ -325,13 +483,18 @@ def test_migration_keeps_saved_anthropic_keys(service):
             for job, offline in (("3" * 8, "false"), ("4" * 8, "true")):
                 conn.execute(text("INSERT INTO jobs (id, article_id, user_id, status, options, log, cost_usd, attempts)"
                                   " VALUES (:j, :a, :u, 'queued', cast(:o as jsonb), '[]', 0, 0)"),
-                             {"j": f"{job}-3333-3333-3333-333333333333", "a": article, "u": user, "o": '{"offline": %s}' % offline})
+                             {"j": f"{job}-3333-3333-3333-333333333333", "a": article, "u": user, "o": '{"offline": %s, "max_chapters": 2}' % offline})
+            conn.execute(text("INSERT INTO listening_progress (user_id, article_id, position_seconds, finished) VALUES (:u, :a, 50, false)"),
+                         {"u": user, "a": article})
         command.upgrade(cfg, "head")
         with db.session() as s:
             row = s.query(ProviderKey).one()
             assert (row.provider, row.hint) == ("anthropic", "cret")
             assert crypto.decrypt(row.key_enc, user, "anthropic") == "sk-ant-secret"
             assert sorted(j.options.get("provider", "") for j in s.query(Job)) == ["", "anthropic"]
+            assert s.query(Article).one().max_chapters == 2  # was a quick test
+            p = s.query(ListeningProgress).one()
+            assert p.listened and p.saved_at and p.position_at and p.position_seconds == 50
         command.downgrade(cfg, "0001")
         with db.engine().begin() as conn:
             assert conn.execute(text("SELECT anthropic_key_hint FROM users")).scalar() == "cret"

@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { api, modelName } from "../api";
 
 export function AddPage() {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const [params] = useSearchParams();
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(params.get("url") ?? "");
   const [mode, setMode] = useState<"ai" | "offline">("ai");
   const [quick, setQuick] = useState(false);
   const [chapters, setChapters] = useState(2);
@@ -93,6 +94,7 @@ export function AddPage() {
           />
           chapters
         </label>
+        {quick && <p className="-mt-3 text-xs text-stone-500">Quick tests are private: only you see them, and they don't replace the full article.</p>}
 
         {submit.error && <p className="rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-300">{submit.error.message}</p>}
         <div className="flex items-center gap-4">

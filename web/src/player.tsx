@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, audioUrl, clock, coverUrl, type ArticleDetail, type Chapter } from "./api";
+import { audioUrl, clock, coverUrl, type Article, type ArticleDetail, type Chapter } from "./api";
 import { Cover } from "./Cover";
+import { savePlace } from "./progress";
 
 // One <audio> element for the whole app, so playback continues while the
 // listener browses. Lock-screen controls come from the Media Session API.
@@ -42,11 +43,19 @@ export function chapterAt(chapters: Chapter[], t: number): number {
   return idx;
 }
 
+/** Where Play starts: the saved place, or the beginning once the end was reached. */
+export function resumePoint(a: Article): number {
+  const atEnd = !!a.duration_seconds && a.position_seconds >= a.duration_seconds - 5;
+  return a.position_seconds > 5 && !atEnd ? a.position_seconds : 0;
+}
+
 export function PlayerProvider({ children }: { children: ReactNode }) {
   const audio = useRef<HTMLAudioElement | null>(null);
   if (audio.current === null && typeof Audio !== "undefined") {
     audio.current = new Audio();
     audio.current.preload = "metadata";
+    // Needed for the service worker to answer Range requests from a download.
+    audio.current.crossOrigin = "anonymous";
   }
   const qc = useQueryClient();
   const [article, setArticle] = useState<ArticleDetail | null>(null);
@@ -66,9 +75,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!force && now - lastSaved.current < 10_000) return;
       lastSaved.current = now;
       const finished = el.duration > 0 && el.currentTime >= el.duration - 2;
-      api.saveProgress(article.id, el.currentTime, finished).catch(() => {});
+      void savePlace(article.id, el.currentTime, finished).then(() => {
+        if (!force) return;
+        qc.invalidateQueries({ queryKey: ["articles"] });
+        qc.invalidateQueries({ queryKey: ["article", article.id] });
+      });
     },
-    [article],
+    [article, qc],
   );
 
   useEffect(() => {
@@ -82,7 +95,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const onPause = () => {
       setPlaying(false);
       save(true);
-      qc.invalidateQueries({ queryKey: ["articles"] });
     };
     const onMeta = () => setDuration(el.duration);
     el.addEventListener("timeupdate", onTime);
@@ -97,7 +109,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       el.removeEventListener("ended", onPause);
       el.removeEventListener("loadedmetadata", onMeta);
     };
-  }, [save, qc]);
+  }, [save]);
 
   const play = useCallback(
     (a: ArticleDetail, at?: number) => {
@@ -106,7 +118,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!article || article.id !== a.id) {
         if (article) save(true);
         el.src = audioUrl(a.id);
-        const start = at ?? (a.finished ? 0 : a.position_seconds);
+        const start = at ?? resumePoint(a);
         el.currentTime = start;
         setTime(start);
         setDuration(a.duration_seconds ?? 0);

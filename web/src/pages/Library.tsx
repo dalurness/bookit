@@ -1,14 +1,15 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
-import { api, formatDuration, type Article } from "../api";
-import { Cover } from "../Cover";
+import { api, ApiError } from "../api";
+import { Empty, Grid, LibraryTabs, LoadError, SearchBox, SectionTitle } from "../lists";
+import { DownloadList } from "./Downloads";
 
 export function LibraryPage() {
   const [q, setQ] = useState("");
   const articles = useQuery({
-    queryKey: ["articles", q],
-    queryFn: () => api.articles(q),
+    queryKey: ["articles", "library", q],
+    queryFn: () => api.articles("library", q),
     refetchInterval: (query) =>
       query.state.data?.some((a) => a.status === "queued" || a.status === "running") ? 3000 : false,
   });
@@ -17,20 +18,25 @@ export function LibraryPage() {
   const ready = all.filter((a) => a.status === "ready");
   const listening = ready.filter((a) => a.position_seconds > 5 && !a.finished);
 
+  if (articles.error && !articles.data && !(articles.error instanceof ApiError)) {
+    return (
+      <div className="space-y-6">
+        <LibraryTabs />
+        <p className="text-sm text-stone-300">Your library needs a connection. These are on this device:</p>
+        <DownloadList />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-8">
-      <input
-        type="search"
-        value={q}
-        onChange={(e) => setQ(e.target.value)}
-        placeholder="Search titles, authors, sites"
-        className="w-full rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm outline-none focus:border-amber-500"
-      />
-      {articles.error && <p className="text-red-400">{articles.error.message}</p>}
+      <LibraryTabs />
+      <SearchBox value={q} onChange={setQ} placeholder="Search your library" />
+      {articles.error && !articles.data && <LoadError error={articles.error} />}
 
       {pending.length > 0 && (
         <section>
-          <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-400">Your queue</h2>
+          <SectionTitle>Your queue</SectionTitle>
           <ul className="divide-y divide-white/5 rounded-xl bg-white/[0.03]">
             {pending.map((a) => (
               <li key={a.id}>
@@ -47,56 +53,34 @@ export function LibraryPage() {
 
       {listening.length > 0 && !q && (
         <section>
-          <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-400">Continue listening</h2>
+          <SectionTitle>Continue listening</SectionTitle>
           <Grid articles={listening} />
         </section>
       )}
 
       <section>
-        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-400">{q ? "Results" : "Library"}</h2>
+        <SectionTitle>{q ? "Results" : "Your library"}</SectionTitle>
         {articles.isPending ? (
           <p className="text-stone-500">Loading…</p>
-        ) : ready.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-white/10 px-6 py-12 text-center">
-            <p className="text-stone-300">{q ? "Nothing matches." : "No audiobooks yet."}</p>
-            {!q && (
-              <Link to="/add" className="mt-4 inline-block rounded-full bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950">
-                Add an article
-              </Link>
-            )}
-          </div>
-        ) : (
+        ) : ready.length > 0 ? (
           <Grid articles={ready} />
+        ) : q ? (
+          <Empty>Nothing in your library matches.</Empty>
+        ) : (
+          <Empty>
+            <p>Articles you add, save or listen to are kept here.</p>
+            <div className="mt-4 flex justify-center gap-3">
+              <Link to="/discover" className="rounded-full bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950">Discover articles</Link>
+              <Link to="/add" className="rounded-full border border-white/10 px-4 py-2 text-sm">Add your own</Link>
+            </div>
+          </Empty>
         )}
       </section>
     </div>
   );
 }
 
-function Grid({ articles }: { articles: Article[] }) {
-  return (
-    <ul className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-      {articles.map((a) => (
-        <li key={a.id}>
-          <Link to={`/a/${a.id}`} className="group block">
-            <Cover article={a} className="transition group-hover:brightness-110" />
-            {a.position_seconds > 5 && a.duration_seconds ? (
-              <div className="mt-1.5 h-1 overflow-hidden rounded bg-white/10">
-                <div className="h-full bg-amber-500" style={{ width: `${a.finished ? 100 : (a.position_seconds / a.duration_seconds) * 100}%` }} />
-              </div>
-            ) : null}
-            <p className="mt-2 line-clamp-2 text-sm font-medium leading-snug">{a.title}</p>
-            <p className="mt-0.5 truncate text-xs text-stone-400">
-              {[a.author || a.site_name, formatDuration(a.duration_seconds)].filter(Boolean).join(" · ")}
-            </p>
-          </Link>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-export function StatusDot({ status }: { status: string }) {
+function StatusDot({ status }: { status: string }) {
   const color = status === "failed" ? "bg-red-500" : status === "ready" ? "bg-emerald-500" : "bg-amber-500 animate-pulse";
   return <span className={`h-2 w-2 shrink-0 rounded-full ${color}`} aria-hidden />;
 }
