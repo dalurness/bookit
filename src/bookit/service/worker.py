@@ -30,7 +30,7 @@ from ..llm import BudgetExceeded, load_config
 from ..pipeline import Cancelled, NotAnArticle, Options, run
 from ..providers import DEFAULT_PROVIDER, PROVIDERS, ProviderError
 from ..tts import HttpSpeech, Voice
-from . import crypto
+from . import crypto, store
 from .db import Article, Job, ProviderKey, now, session
 from .scans import adapted_chapters, read_facts, record_facts
 from .settings import get_settings
@@ -239,10 +239,15 @@ def process(job_id: uuid.UUID, voice: Voice | None = None, stopping: threading.E
                 run_id=str(job_id),
                 max_usd=max_usd,
             ))
-        _register(article_id, work, Path(out))
+        audio = Path(out)
+        cover = next((p for p in (work / "cover.jpg", work / "cover.png") if p.exists()), None)
+        in_bucket = store.keep(article_id, *filter(None, (audio, cover)))
+        _register(article_id, work, audio, cover)
         _finish(job_id, "done", None, work)
         # Uncompressed speech, about ten times the size of the finished audio.
         shutil.rmtree(work / "audio", ignore_errors=True)
+        if in_bucket:
+            audio.unlink()
     except ShuttingDown:
         _put_back(job_id, work)
     except Cancelled:
@@ -305,10 +310,9 @@ def _put_back(job_id: uuid.UUID, work: Path) -> None:
     log.info("job %s put back in the queue", job_id)
 
 
-def _register(article_id: uuid.UUID, work: Path, audio: Path) -> None:
+def _register(article_id: uuid.UUID, work: Path, audio: Path, cover: Path | None) -> None:
     manifest = json.loads((work / "manifest.json").read_text())
     meta, listing = manifest["metadata"], manifest["listing"]
-    cover = next((p.name for p in (work / "cover.jpg", work / "cover.png") if p.exists()), None)
     with session() as db:
         a = db.get(Article, article_id)
         a.status = "ready"
@@ -324,7 +328,7 @@ def _register(article_id: uuid.UUID, work: Path, audio: Path) -> None:
         a.cost_usd = manifest["cost_usd"]
         a.audio_file = audio.name
         a.audio_bytes = audio.stat().st_size
-        a.cover_file = cover
+        a.cover_file = cover.name if cover else None
         db.commit()
 
 

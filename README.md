@@ -168,6 +168,11 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   The homelab runs the tag written in `apps/bookit/app.yaml` of
   dalurness/homelab. A worker told to exit puts its job back in the queue, and
   the next one carries on from the last finished chapter.
+- **Files**: with `BOOKIT_S3_BUCKET` set (plus `_ENDPOINT`, `_REGION`,
+  `_ACCESS_KEY` and `_SECRET_KEY`), finished audio and covers go to that
+  S3-compatible bucket, and the data directory only holds work in progress.
+  Without it everything stays in the data directory. Either way the API serves
+  the files itself, to signed-in users only.
 - **Limits**: `BOOKIT_DAILY_LIMIT` articles per user per day (20) and
   `BOOKIT_MAX_WORDS` words per article (30,000), on top of the
   spending limit of each run (the model config's budget when none is given).
@@ -208,3 +213,5 @@ uv run pytest
 
 The service tests need an empty Postgres database they may wipe:
 `BOOKIT_TEST_DATABASE_URL=postgresql+psycopg://bookit:bookit@localhost:5432/bookit_test uv run pytest`.
+The bucket test also needs `BOOKIT_TEST_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY`
+and `_SECRET_KEY` for a bucket it may write to.

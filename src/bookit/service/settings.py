@@ -15,7 +15,12 @@ def _env(name: str, default: str = "") -> str:
 @dataclass(frozen=True)
 class Settings:
     database_url: str
-    data_dir: Path  # work directories and finished audio live here
+    data_dir: Path  # work directories live here, and finished audio if there is no bucket
+    s3_bucket: str  # an S3-compatible bucket for finished audio and covers; empty keeps them in data_dir
+    s3_endpoint: str
+    s3_region: str
+    s3_access_key: str
+    s3_secret_key: str
     public_url: str  # used to build sign-in links
     secret_key: str  # base64, 32 bytes; empty means read or create data_dir/secret.key
     smtp_host: str
@@ -46,6 +51,11 @@ def get_settings() -> Settings:
     return Settings(
         database_url=_env("DATABASE_URL", "postgresql+psycopg://bookit:bookit@localhost:5432/bookit"),
         data_dir=Path(_env("DATA_DIR", "./data")),
+        s3_bucket=_env("S3_BUCKET"),
+        s3_endpoint=_env("S3_ENDPOINT"),
+        s3_region=_env("S3_REGION", "garage"),
+        s3_access_key=_env("S3_ACCESS_KEY"),
+        s3_secret_key=_env("S3_SECRET_KEY"),
         public_url=_env("PUBLIC_URL", "http://localhost:8080").rstrip("/"),
         secret_key=_env("SECRET_KEY"),
         smtp_host=_env("SMTP_HOST"),
