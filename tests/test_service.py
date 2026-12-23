@@ -500,3 +500,21 @@ def test_migration_keeps_saved_anthropic_keys(service):
             assert conn.execute(text("SELECT anthropic_key_hint FROM users")).scalar() == "cret"
     finally:
         command.upgrade(cfg, "head")
+
+
+def test_sign_in_emails_are_limited(clean, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from bookit.service import auth
+    from bookit.service.api import app
+
+    client = TestClient(app)
+    ask = lambda email: client.post("/api/auth/request", json={"email": email}).status_code
+    assert [ask("a@example.com") for _ in range(4)] == [200, 200, 200, 429]
+    assert ask("b@example.com") == 200
+
+    import dataclasses
+
+    few = dataclasses.replace(auth.get_settings(), login_emails_per_hour=5)
+    monkeypatch.setattr(auth, "get_settings", lambda: few)
+    assert [ask("c@example.com"), ask("d@example.com")] == [200, 429]

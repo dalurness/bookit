@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import signal
 import socket
 import threading
@@ -82,10 +83,15 @@ def requeue_stale() -> int:
         return len(stale)
 
 
+class ShuttingDown(Exception):
+    """The worker has been told to exit; the job goes back in the queue."""
+
+
 class JobReporter:
     """Writes stage changes and log lines to the job row as the pipeline runs."""
 
-    def __init__(self, job_id: uuid.UUID, work: Path):
+    def __init__(self, job_id: uuid.UUID, work: Path, stopping: threading.Event | None = None):
+        self.stopping = stopping
         self.job_id = job_id
         self.work = work
         self._stage = ""
@@ -127,7 +133,9 @@ class JobReporter:
             db.commit()
 
     def check(self) -> None:
-        """Stop if the user asked to. Looks at most once a second."""
+        """Stop if the worker is exiting or the user asked to. Looks at most once a second."""
+        if self.stopping is not None and self.stopping.is_set():
+            raise ShuttingDown
         if time.monotonic() - self._checked < 1.0:
             return
         self._checked = time.monotonic()
@@ -191,7 +199,7 @@ def _voice() -> Voice:
     return HttpSpeech(s.tts_url, s.voice, s.speed)
 
 
-def process(job_id: uuid.UUID, voice: Voice | None = None) -> None:
+def process(job_id: uuid.UUID, voice: Voice | None = None, stopping: threading.Event | None = None) -> None:
     s = get_settings()
     with session() as db:
         job = db.get(Job, job_id)
@@ -211,7 +219,7 @@ def process(job_id: uuid.UUID, voice: Voice | None = None) -> None:
             api_key = crypto.decrypt(saved.key_enc, str(job.user_id), provider)
 
     work = s.work_root / str(article_id)
-    reporter = JobReporter(job_id, work)
+    reporter = JobReporter(job_id, work, stopping)
     try:
         with Heartbeat(reporter):
             out = run(Options(
@@ -233,6 +241,10 @@ def process(job_id: uuid.UUID, voice: Voice | None = None) -> None:
             ))
         _register(article_id, work, Path(out))
         _finish(job_id, "done", None, work)
+        # Uncompressed speech, about ten times the size of the finished audio.
+        shutil.rmtree(work / "audio", ignore_errors=True)
+    except ShuttingDown:
+        _put_back(job_id, work)
     except Cancelled:
         _finish(job_id, "stopped", None, work)
     except BudgetExceeded:
@@ -279,6 +291,20 @@ def _finish(job_id: uuid.UUID, status: str, error: str | None, work: Path | None
         db.commit()
 
 
+def _put_back(job_id: uuid.UUID, work: Path) -> None:
+    """The next worker carries on from the last finished chapter."""
+    with session() as db:
+        job = db.get(Job, job_id, with_for_update=True)
+        if job is None:
+            return
+        article = db.get(Article, job.article_id)
+        job.status = article.status = "stopped" if job.cancel_requested else "queued"
+        job.attempts -= 1  # not the job's fault
+        _account(job, article, work)
+        db.commit()
+    log.info("job %s put back in the queue", job_id)
+
+
 def _register(article_id: uuid.UUID, work: Path, audio: Path) -> None:
     manifest = json.loads((work / "manifest.json").read_text())
     meta, listing = manifest["metadata"], manifest["listing"]
@@ -308,7 +334,7 @@ def main() -> None:
     stopping = threading.Event()
 
     def stop(*_):
-        log.info("stopping after the current job")
+        log.info("stopping at the next safe point")
         stopping.set()
 
     signal.signal(signal.SIGTERM, stop)
@@ -330,4 +356,4 @@ def main() -> None:
             stopping.wait(POLL_SECONDS)
             continue
         log.info("job %s claimed", job_id)
-        process(job_id)
+        process(job_id, stopping=stopping)

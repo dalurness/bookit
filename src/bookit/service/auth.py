@@ -16,7 +16,7 @@ from datetime import timedelta
 from email.message import EmailMessage
 
 from fastapi import Cookie, Depends, HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from .db import AuthSession, LoginToken, User, get_db, now
@@ -27,6 +27,7 @@ log = logging.getLogger("bookit.auth")
 COOKIE = "bookit_session"
 LINK_TTL = timedelta(minutes=15)
 SESSION_TTL = timedelta(days=60)
+LINKS_PER_EMAIL = 3  # in LINK_TTL
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -41,7 +42,18 @@ def normalize_email(email: str) -> str:
     return email
 
 
+def _limit_links(db: Session, email: str) -> None:
+    """Asking for a link needs no account, so keep it from being used to flood an inbox or run up the mail bill."""
+    recent = select(func.count()).select_from(LoginToken)
+    if db.scalar(recent.where(LoginToken.email == email, LoginToken.created_at > now() - LINK_TTL)) >= LINKS_PER_EMAIL:
+        raise HTTPException(429, "We've already sent you a few links. Check your email, or try again in 15 minutes.")
+    if db.scalar(recent.where(LoginToken.created_at > now() - timedelta(hours=1))) >= get_settings().login_emails_per_hour:
+        log.error("sign-in email limit reached; not sending more this hour")
+        raise HTTPException(429, "Too many people are signing in right now. Try again later.")
+
+
 def create_login_link(db: Session, email: str) -> str:
+    _limit_links(db, email)
     token = secrets.token_urlsafe(32)
     db.add(LoginToken(token_hash=_hash(token), email=email, expires_at=now() + LINK_TTL))
     db.execute(delete(LoginToken).where(LoginToken.expires_at < now() - timedelta(days=1)))

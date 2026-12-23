@@ -164,9 +164,15 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   recently added articles. Popularity is the number of different people who
   listened for at least 30 seconds. Search covers titles, topics, authors,
   sites, blurbs and chapter names.
+- **Deploying**: every push to `main` builds `ghcr.io/dalurness/bookit:sha-<commit>`.
+  The homelab runs the tag written in `apps/bookit/app.yaml` of
+  dalurness/homelab. A worker told to exit puts its job back in the queue, and
+  the next one carries on from the last finished chapter.
 - **Limits**: `BOOKIT_DAILY_LIMIT` articles per user per day (20) and
   `BOOKIT_MAX_WORDS` words per article (30,000), on top of the
   spending limit of each run (the model config's budget when none is given).
+  Sign-in emails: 3 per address in 15 minutes, `BOOKIT_LOGIN_EMAILS_PER_HOUR`
+  (30) in total.
 - **Player**: one `.m4a` per article served with Range requests, chapters and
   sub-headings as jump points, 15/30 second skips, speed, sleep timer,
   lock-screen controls (Media Session), and listening position synced to the
