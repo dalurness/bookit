@@ -19,9 +19,10 @@ import httpx
 import numpy as np
 
 from . import ai_stages, chapters as chapters_mod, speech
+from .estimate import estimate
 from .extract import extract
 from .fetch import FetchError, fetch, get_public, normalize_url
-from .llm import Call, Ledger, Router, load_config, resolve_model
+from .llm import Call, Ledger, Router, load_config
 from .models import AdaptedChapter, Chapter, Extracted, ListingInfo, Triage
 from .package import build_m4a
 from .providers import DEFAULT_PROVIDER, ProviderError
@@ -35,7 +36,7 @@ _OUTPUTS = {
     "extract": ["extracted.json"],
     "chapters": ["chapters.json"],
     "triage": ["triage.json"],
-    "images": ["images.json"],
+    "images": ["images.json", "images.partial.json"],
     "adapt": ["adapted"],
     "listing": ["listing.json"],
     "speech": ["audio"],
@@ -60,6 +61,14 @@ class Options:
     work_dir: Path | None = None  # use this directory instead of work_root/<slug>
     log: Callable[[str], None] = field(default=lambda msg: print(msg, flush=True))
     on_stage: Callable[[str], None] = field(default=lambda stage: None)  # called as each stage starts
+    on_progress: Callable[[int, int, float], None] = field(default=lambda done, total, usd: None)  # within the stage; usd is this run's
+    check: Callable[[], None] = field(default=lambda: None)  # called often; raise Cancelled to stop, keeping finished work
+    run_id: str = ""  # marks the calls and chapters this run pays for; a resumed run can belong to someone else
+    max_usd: float | None = None  # stop once this run has spent this much; None uses the config's budget for the article
+
+
+class Cancelled(Exception):
+    """Someone asked for the run to stop. What is finished stays in the work directory."""
 
 
 class NotAnArticle(Exception):
@@ -81,6 +90,13 @@ def _clear_from(work: Path, stage: str) -> None:
                 p.unlink()
 
 
+def _write(path: Path, text: str) -> None:
+    """Write through a temporary file, so a run killed halfway never leaves half a file that looks finished."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
 def run(opts: Options) -> Path:
     is_file = Path(opts.source).exists()
     if is_file:
@@ -88,17 +104,28 @@ def run(opts: Options) -> Path:
     else:
         url = normalize_url(opts.source)
     work = opts.work_dir or opts.work_root / slug_for(url)
-    _log, stage = opts.log, opts.on_stage
+    _log = opts.log
+
+    def stage(name: str) -> None:
+        opts.check()
+        opts.on_stage(name)
+
     work.mkdir(parents=True, exist_ok=True)
     if opts.redo:
         _clear_from(work, opts.redo)
 
     config = load_config(opts.config_path)
-    ledger = Ledger(budget_usd=config["budget"]["max_usd_per_article"])
     costs_path = work / "costs.json"
+    ledger = Ledger(budget_usd=config["budget"]["max_usd_per_article"], path=costs_path, run_id=opts.run_id)
     if costs_path.exists():
         ledger.calls = [Call(**c) for c in json.loads(costs_path.read_text())["calls"]]
-    router = Router(config, ledger, opts.provider, api_key=opts.api_key)
+    if opts.max_usd is not None:
+        # A limit someone sets covers their own run, not what others spent before it.
+        ledger.budget_usd = ledger.spent - ledger.spent_by(opts.run_id) + opts.max_usd
+    router = Router(config, ledger, opts.provider, api_key=opts.api_key, before_call=opts.check)
+
+    def progress(n: int, total: int) -> None:
+        opts.on_progress(n, total, ledger.spent_by(opts.run_id))
 
     def done(stage: str) -> bool:
         if opts.stop_after and STAGES.index(stage) >= STAGES.index(opts.stop_after):
@@ -140,7 +167,7 @@ def run(opts: Options) -> Path:
     chs = [Chapter.model_validate(c) for c in json.loads((work / "chapters.json").read_text())]
     _log(f"{len(chs)} chapters, {sum(c.stats.words for c in chs):,} words: {meta.title!r} by {meta.author or 'unknown'}")
     if opts.estimate:
-        print_estimate(chs, config, opts.provider)
+        print_estimate(chs, config, opts.provider, opts.max_chapters)
         return work
     if done("chapters"):
         return work
@@ -153,7 +180,6 @@ def run(opts: Options) -> Path:
         else:
             _log("triage")
             tri = ai_stages.triage(router, meta, chs)
-            ledger.save(costs_path)
         (work / "triage.json").write_text(tri.model_dump_json(indent=2))
     tri = Triage.model_validate_json((work / "triage.json").read_text())
     if not tri.is_article:
@@ -171,25 +197,30 @@ def run(opts: Options) -> Path:
     # 5. image descriptions
     stage("images")
     if not (work / "images.json").exists():
-        descriptions: dict[str, str] = {}
-        if not opts.offline:
-            for ch in narrate:
-                for i, b in enumerate(ch.blocks):
-                    if b.kind == "image" and b.src and b.src.startswith("http") and b.src not in descriptions:
-                        _log(f"describing image {b.src}")
-                        try:
-                            desc = ai_stages.describe_image(router, b, ai_stages.nearby_text(ch.blocks, i))
-                        except (ProviderError, FetchError, httpx.HTTPError) as e:
-                            # Providers accept different image types. One they can't
-                            # use costs its description, not the whole article.
-                            if isinstance(e, ProviderError) and e.kind != "request":
-                                raise
-                            _log(f"skipping that image: {e}")
-                            continue
-                        if desc:
-                            descriptions[b.src] = desc
-            ledger.save(costs_path)
-        (work / "images.json").write_text(json.dumps(descriptions, indent=2))
+        # Saved one by one, so a stopped run doesn't pay for the same image twice.
+        partial = work / "images.partial.json"
+        seen: dict[str, str | None] = json.loads(partial.read_text()) if partial.exists() else {}
+        todo = [] if opts.offline else [
+            (ch, i, b) for ch in narrate for i, b in enumerate(ch.blocks)
+            if b.kind == "image" and b.src and b.src.startswith("http")
+        ]
+        for n, (ch, i, b) in enumerate(todo):
+            progress(n, len(todo))
+            if b.src in seen:
+                continue
+            _log(f"describing image {b.src}")
+            try:
+                seen[b.src] = ai_stages.describe_image(router, b, ai_stages.nearby_text(ch.blocks, i))
+            except (ProviderError, FetchError, httpx.HTTPError) as e:
+                # Providers accept different image types. One they can't
+                # use costs its description, not the whole article.
+                if isinstance(e, ProviderError) and e.kind != "request":
+                    raise
+                _log(f"skipping that image: {e}")
+                seen[b.src] = None
+            _write(partial, json.dumps(seen, indent=2))
+        _write(work / "images.json", json.dumps({src: d for src, d in seen.items() if d}, indent=2))
+        partial.unlink(missing_ok=True)
     descriptions = json.loads((work / "images.json").read_text())
     if done("images"):
         return work
@@ -202,7 +233,8 @@ def run(opts: Options) -> Path:
     titles = [c.title for c in narrate]
     adapted: list[AdaptedChapter] = []
     previous_tail = ""
-    for ch in narrate:
+    for n, ch in enumerate(narrate):
+        progress(n, len(narrate))
         path = adapted_dir / f"{ch.index:03d}.json"
         if not path.exists():
             if opts.offline:
@@ -211,11 +243,12 @@ def run(opts: Options) -> Path:
                 cx = plan[ch.index].complexity
                 _log(f"adapting chapter {ch.index} ({cx}): {ch.title}")
                 a = ai_stages.adapt_chapter(router, meta, titles, ch, cx, previous_tail, descriptions, min_ratio)
-                ledger.save(costs_path)
-            path.write_text(a.model_dump_json(indent=2))
+            a.by = opts.run_id
+            _write(path, a.model_dump_json(indent=2))
         a = AdaptedChapter.model_validate_json(path.read_text())
         adapted.append(a)
         previous_tail = a.text[-600:]
+    progress(len(narrate), len(narrate))
     (adapted_dir / "script.txt").write_text("\n\n".join(f"## {a.title}\n\n{a.text}" for a in adapted))
     if done("adapt"):
         return work
@@ -228,7 +261,6 @@ def run(opts: Options) -> Path:
         else:
             _log("writing the library listing")
             info = ai_stages.listing(router, meta, narrate)
-            ledger.save(costs_path)
         (work / "listing.json").write_text(info.model_dump_json(indent=2))
     info = ListingInfo.model_validate_json((work / "listing.json").read_text())
     if done("listing"):
@@ -246,6 +278,7 @@ def run(opts: Options) -> Path:
         write_wav(intro_path, np.concatenate([opts.voice.speak(speech.intro(meta.title, meta.author, meta.site_name)), silence(1.0)]))
     parts.append((meta.title or "Opening", intro_path))
     for n, a in enumerate(adapted, start=1):
+        progress(n - 1, len(adapted))
         path = audio_dir / f"{a.index + 1:03d}.wav"
         sections_path = path.with_suffix(".sections.json")
         if not path.exists():
@@ -259,13 +292,17 @@ def run(opts: Options) -> Path:
                 if kind == "section":
                     sections.append({"title": value, "offset": round(samples / SAMPLE_RATE, 2)})
                     continue
+                opts.check()
                 for chunk in (opts.voice.speak(value), silence(0.45)):
                     pieces.append(chunk)
                     samples += len(chunk)
             pieces.append(silence(1.0))
-            write_wav(path, np.concatenate(pieces))
+            # The audio goes last: a chapter counts as spoken once it is there.
             sections_path.write_text(json.dumps(sections, indent=2))
+            write_wav(path.with_suffix(".part"), np.concatenate(pieces))
+            path.with_suffix(".part").replace(path)
         parts.append((a.title, path))
+    progress(len(adapted), len(adapted))
     if done("speech"):
         return work
 
@@ -313,48 +350,15 @@ def run(opts: Options) -> Path:
     return out
 
 
-def _tokens(text: str) -> int:
-    # About 4 characters a token for English prose; code runs denser.
-    return max(1, len(text) // 4)
-
-
-def print_estimate(chs: list[Chapter], config: dict, provider: str = DEFAULT_PROVIDER) -> None:
-    """Rough AI cost from text length, before any call is made.
-
-    Assumes every chapter is narrated and routed by the code/table heuristic;
-    triage can move chapters between the two routes or skip them.
-    """
-    prices = config.get("prices", {})
-
-    def model_for(stage: str) -> str:
-        return resolve_model(config, provider, config["stages"][stage]["model"])
-
-    def usd(model: str, tin: int, tout: int) -> float:
-        p = prices.get(model)
-        return (tin * p["input"] + tout * p["output"]) / 1e6 if p else 0.0
-
-    system = _tokens(ai_stages.ADAPT_SYSTEM) + 25 * len(chs)
-    rows = []
-    total = 0.0
-    tri = model_for("triage")
-    cost = usd(tri, _tokens(ai_stages.TRIAGE_SYSTEM) + 110 * len(chs), 40 * len(chs))
-    rows.append(("triage", tri, cost))
-    total += cost
-    for ch in chs:
-        route = "adapt_dense" if chapters_mod.heuristic_complexity(ch) == "dense" else "adapt_plain"
-        model = model_for(route)
-        tin = system + _tokens(chapters_mod.render(ch.blocks)) + 200
-        tout = int(ch.stats.prose_words * 1.4) + 60 * ch.stats.code_blocks + 80 * ch.stats.tables
-        cost = usd(model, tin, tout)
-        rows.append((f"chapter {ch.index}: {ch.title[:40]}", model, cost))
-        total += cost
-    lst = model_for("listing")
-    cost = usd(lst, 2500, 200)
-    rows.append(("listing", lst, cost))
-    total += cost
-    for name, model, cost in rows:
-        print(f"  {name:<52} {model:<28} ${cost:.4f}")
-    print(f"  {'estimated total (before thinking tokens, without caching)':<81} ${total:.4f}")
+def print_estimate(chs: list[Chapter], config: dict, provider: str = DEFAULT_PROVIDER, max_chapters: int | None = None) -> None:
+    est = estimate(chs, config, provider, max_chapters=max_chapters)
+    for what, model, usd in est.lines:
+        print(f"  {what[:52]:<52} {model:<28} ${usd:.4f}")
+    print(f"  {'estimated total':<81} ${est.usd:.4f}")
+    print(f"  {'at most, if rewrites have to be repeated':<81} ${est.high_usd:.4f}")
+    print(f"  about {est.audio_seconds / 60:.0f} minutes of audio")
+    if est.unpriced:
+        print(f"  no price listed for {', '.join(est.unpriced)}, so the total leaves it out")
 
 
 def _download_cover(image_url: str, work: Path, _log: Callable[[str], None] = print) -> Path | None:
