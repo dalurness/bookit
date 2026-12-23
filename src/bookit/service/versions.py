@@ -78,9 +78,12 @@ def _hash(a: Article) -> str | None:
     return a.content_hash
 
 
-def versions_out(db: Session, articles: list[Article], user: User, text: str | None) -> list[dict[str, Any]]:
-    """`text` is the content hash to compare with; same_text is None when that can't be told."""
+def versions_out(db: Session, articles: list[Article], user: User, text: str | None = None) -> list[dict[str, Any]]:
+    """`text` is the content hash to compare with, by default the first one's.
+    same_text is None when that can't be told."""
     who = credits(db, articles, user)
+    if text is None and articles:
+        text = _hash(articles[0])
     return [
         {
             "id": str(a.id),

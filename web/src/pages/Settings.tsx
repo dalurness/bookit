@@ -44,12 +44,46 @@ export function SettingsPage() {
       <section className="space-y-3">
         <h2 className="text-lg font-semibold">Account</h2>
         <p className="text-sm text-stone-400">Signed in as <span className="text-stone-200">{me.data?.email}</span></p>
+        {me.data && <NameForm key={me.data.name} name={me.data.name ?? ""} />}
         <button onClick={() => (!saved.length || confirm("Signing out also deletes the downloads on this device. Sign out?")) && logout.mutate()} className="rounded-full border border-white/10 px-4 py-2 text-sm hover:bg-white/5">
           Sign out
         </button>
         {logout.error && <p className="text-sm text-red-400">Couldn't sign out: {logout.error.message}</p>}
       </section>
     </div>
+  );
+}
+
+function NameForm({ name: saved }: { name: string }) {
+  const qc = useQueryClient();
+  const [name, setName] = useState(saved);
+  const save = useMutation({
+    mutationFn: () => api.saveName(name),
+    onSuccess: () => qc.invalidateQueries(),
+  });
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        save.mutate();
+      }}
+      className="space-y-1.5"
+    >
+      <label htmlFor="name" className="block text-sm text-stone-400">Your name on audiobooks you help make</label>
+      <div className="flex gap-2">
+        <input
+          id="name"
+          maxLength={40}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Anonymous"
+          className="min-w-0 flex-1 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none focus:border-amber-500"
+        />
+        <button disabled={save.isPending || name.trim() === saved} className="rounded-full border border-white/10 px-4 py-2 text-sm hover:bg-white/5 disabled:opacity-50">Save</button>
+      </div>
+      <p className="text-xs text-stone-500">Everyone signed in can see it. Your email is never shown to them.</p>
+      {save.error && <p className="text-sm text-red-400">{save.error.message}</p>}
+    </form>
   );
 }
 

@@ -24,10 +24,12 @@ Then open <http://localhost:8080>:
 2. Open **Settings** and paste an API key from Anthropic, OpenAI, Google Gemini,
    xAI (Grok) or OpenRouter. It is checked with that provider, then stored encrypted; only
    its last four characters are shown. Save several to choose per article.
-3. **+ Add** a link. Tick *Quick test* to narrate only the first chapters while
-   trying things out, or pick *Read as is, without AI* for a free run.
-4. The article page shows each stage as it runs, with a log. When it is done,
-   press play.
+3. **+ Add** a link and press *Check*. It shows how long the article is and what
+   each of your AI providers would cost, before anything is spent. Tick *Quick
+   test* to narrate only the first chapters while trying things out, or pick
+   *Read as is, without AI* for a free run.
+4. The article page shows each stage as it runs, what has been spent, and a
+   *Stop* button. When it is done, press play.
 
 The first start pulls the Kokoro voice image (a few GB) and can take a minute
 before the voice answers; the worker waits for it. With an NVIDIA GPU the voice
@@ -74,7 +76,7 @@ Useful flags:
 
 | Flag | What it does |
 | --- | --- |
-| `--estimate` | Fetch and split, print the expected AI cost per chapter, stop |
+| `--estimate` | Fetch and split, print the expected AI cost per chapter and the audio length, stop |
 | `--offline` | No AI at all: read prose as is, announce code and tables. A baseline to compare against |
 | `--max-chapters N` | Narrate only the first N chapters, for quick listening tests |
 | `--redo STAGE` | Throw away one stage's saved output (and everything after it) and re-run, e.g. `--redo adapt` after changing a prompt |
@@ -138,21 +140,33 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   `SELECT … FOR UPDATE SKIP LOCKED`, keep a heartbeat, and requeue jobs whose
   worker died. Each article has its own work directory, so a retry resumes at
   the first unfinished stage instead of paying for earlier ones again.
-- **Sharing**: a URL is narrated once and shared by everyone; adding a link
-  that already exists opens the existing audiobook.
+- **Estimates**: a scan fetches and splits the page without AI. The cost comes
+  from token counts measured on real runs ([`estimate.py`](src/bookit/estimate.py)),
+  then is corrected per provider by the median of how its last 20 finished jobs
+  compared with their estimates.
+- **Stopping and continuing**: every chapter is saved as it is rewritten. A run
+  can be stopped by whoever started it, and stops by itself at the spending
+  limit they set. It finishes the call it is on, so it can end slightly over.
+  Anyone can then continue an unfinished article from Discover, on their own key.
+- **Versions**: finished audiobooks are shared by everyone, and a page can have
+  several versions, each its own `articles` row with the same `url`. They are
+  told apart by the models that made them, the date, and whether the article's
+  text differs, with credit to everyone who paid for chapters. Lists show one
+  version per page: the one you have listened to, else the newest. People appear
+  under the name they set in Settings, never their email.
 - **Quick tests** (only the first chapters) are private to whoever ran them and
-  never stand in for the full article.
+  never count as versions of the full article.
 - **Library and history**: each user's library holds what they added, saved or
   listened to for 30 seconds. Removing an article from it keeps the listening
   history, place and read mark. An article can't be deleted while it is in
-  someone else's library.
+  someone else's library, or when someone else paid for part of it.
 - **Discovery**: the Discover page shows the most listened-to and the most
   recently added articles. Popularity is the number of different people who
   listened for at least 30 seconds. Search covers titles, topics, authors,
   sites, blurbs and chapter names.
 - **Limits**: `BOOKIT_DAILY_LIMIT` articles per user per day (20) and
-  `BOOKIT_MAX_WORDS` words per article (30,000), on top of the per-article
-  dollar budget in the model config.
+  `BOOKIT_MAX_WORDS` words per article (30,000), on top of the
+  spending limit of each run (the model config's budget when none is given).
 - **Player**: one `.m4a` per article served with Range requests, chapters and
   sub-headings as jump points, 15/30 second skips, speed, sleep timer,
   lock-screen controls (Media Session), and listening position synced to the

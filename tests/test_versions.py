@@ -201,8 +201,8 @@ def test_versions_of_one_page(world):
     assert (mine["id"], mine["versions"], bobs["id"]) == (second["id"], 2, first["id"])
     popular = ann.get("/api/articles?sort=popular").json()
     assert [(x["id"], x["listeners"]) for x in popular] == [(second["id"], 1)]
-    [other] = detail(ann, second)["other_versions"]
-    assert other["id"] == first["id"] and other["same_text"] is False and other["credits"][0]["name"] == "Ann"
+    [this, other] = detail(ann, second)["all_versions"]
+    assert this["id"] == second["id"] and other["id"] == first["id"] and other["same_text"] is False and other["credits"][0]["name"] == "Ann"
     # Each has its own audio, and deleting one leaves the other.
     assert ann.get(f"/api/articles/{first['id']}/audio").status_code == 200
     assert bob.delete(f"/api/articles/{second['id']}").status_code == 204

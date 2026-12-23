@@ -505,10 +505,14 @@ def get_article(article_id: uuid.UUID, user: Me, db: DB) -> dict[str, Any]:
     progress = db.get(ListeningProgress, (user.id, a.id))
     out = _article_out(a, user, progress)
     out["chapters"] = a.chapters
-    out["job"] = _job_out(_latest_job(db, a.id), user)
+    job = _latest_job(db, a.id)
+    out["job"] = _job_out(job, user)
+    if job is not None:
+        runner = db.get(User, job.user_id) if job.user_id else None
+        out["job"]["by"] = runner.name if runner else None
     out["credits"] = credits(db, [a], user)[a.id]
-    siblings = [] if a.max_chapters else find_versions(db, [a.url], user)
-    out["other_versions"] = versions_out(db, [v for v in siblings if v.id != a.id], user, a.content_hash)
+    versions = [] if a.max_chapters else [a, *(v for v in find_versions(db, [a.url], user) if v.id != a.id)]
+    out["all_versions"] = versions_out(db, versions, user)
     out["remaining"] = None
     if a.status in ("failed", "stopped"):
         out["remaining"] = scans.estimate_work(

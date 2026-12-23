@@ -78,7 +78,7 @@ export function Grid({ articles, showListeners = false }: { articles: Article[];
 }
 
 function Marks({ article: a, downloaded }: { article: Article; downloaded: boolean }) {
-  const marks = [a.max_chapters && "Quick test", a.finished && "✓ Read", downloaded && "↓ Downloaded"].filter(Boolean);
+  const marks = [a.max_chapters && "Quick test", a.versions > 1 && `${a.versions} versions`, a.finished && "✓ Read", downloaded && "↓ Downloaded"].filter(Boolean);
   if (!marks.length) return null;
   return <p className="mt-0.5 text-xs text-amber-400">{marks.join(" · ")}</p>;
 }
