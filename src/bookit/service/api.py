@@ -17,9 +17,9 @@ from typing import Annotated, Any, Literal
 from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Query, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import Text, and_, cast, func, or_, select
-from sqlalchemy.dialects.postgresql import JSONPATH
+from sqlalchemy.dialects.postgresql import JSONPATH, insert
 from sqlalchemy.orm import Session
 
 from ..fetch import FetchError, normalize_url
@@ -187,7 +187,9 @@ def _article_out(a: Article, user: User, progress: ListeningProgress | None = No
         "blurb": a.blurb,
         "tags": a.tags,
         "duration_seconds": a.duration_seconds,
+        "audio_bytes": a.audio_bytes,
         "offline": a.offline,
+        "max_chapters": a.max_chapters,
         "cost_usd": round(a.cost_usd, 4),
         "models": a.models,
         "has_cover": bool(a.cover_file),
@@ -195,12 +197,15 @@ def _article_out(a: Article, user: User, progress: ListeningProgress | None = No
         "created_at": a.created_at,
         "position_seconds": progress.position_seconds if progress else 0,
         "finished": progress.finished if progress else False,
+        "listened_at": progress.position_at if progress and progress.listened else None,
+        "in_library": progress is not None and progress.saved_at is not None,
         "listeners": listeners,
     }
 
 
-# Pressing play saves a position straight away, so a listener only counts
-# towards popularity after this long (or after finishing a shorter article).
+# Pressing play saves a position straight away, so an article only enters the
+# listener's history and library, and counts towards its popularity, after this
+# long (or after finishing a shorter article).
 LISTENED_SECONDS = 30
 
 
@@ -209,21 +214,33 @@ def _listener_counts():
     p = ListeningProgress
     return (
         select(p.article_id, func.count().label("listeners"))
-        .where(or_(p.position_seconds >= LISTENED_SECONDS, p.finished))
+        .where(p.listened)
         .group_by(p.article_id)
         .subquery()
     )
+
+
+def _my_row(db: Session, user: User, article_id: uuid.UUID) -> ListeningProgress:
+    """The user's row for an article, created if needed and locked for the update."""
+    key = {"user_id": user.id, "article_id": article_id}
+    db.execute(insert(ListeningProgress).values(**key, position_seconds=0, finished=False).on_conflict_do_nothing())
+    return db.scalars(select(ListeningProgress).filter_by(**key).with_for_update()).one()
 
 
 @app.get("/api/articles")
 def list_articles(
     user: Me,
     db: DB,
+    view: Literal["shared", "library", "history"] = "shared",
     q: Annotated[str, Query(max_length=200)] = "",
     sort: Literal["recent", "popular"] = "recent",
     limit: Annotated[int, Query(ge=1, le=500)] = 500,
 ) -> list[dict[str, Any]]:
-    """Ready articles, plus the signed-in user's own that are still in progress or failed.
+    """Articles in one of three views.
+
+    `shared`: every finished article, for everyone. `library`: the user's own
+    library, with their quick tests and articles still in progress or failed.
+    `history`: what they have listened to, latest first.
 
     Every word of `q` has to appear somewhere in the article's details; title
     matches come first. `sort=popular` lists only articles someone has listened to.
@@ -231,10 +248,19 @@ def list_articles(
     counts = _listener_counts()
     listeners = func.coalesce(counts.c.listeners, 0)
     stmt = (
-        select(Article, listeners)
+        select(Article, ListeningProgress, listeners)
         .outerjoin(counts, counts.c.article_id == Article.id)
-        .where(or_(Article.status == "ready", Article.submitted_by == user.id))
+        .outerjoin(ListeningProgress, and_(ListeningProgress.article_id == Article.id,
+                                           ListeningProgress.user_id == user.id))
     )
+    if view == "shared":
+        stmt = stmt.where(Article.status == "ready", Article.max_chapters.is_(None))
+    elif view == "library":
+        unshared = or_(Article.status != "ready", Article.max_chapters.is_not(None))
+        stmt = stmt.where(or_(ListeningProgress.saved_at.is_not(None),
+                              and_(Article.submitted_by == user.id, unshared)))
+    else:
+        stmt = stmt.where(ListeningProgress.listened)
     words = q.split()
     if words:
         fields = [
@@ -246,11 +272,13 @@ def list_articles(
         stmt = stmt.where(*(or_(*(f.icontains(w, autoescape=True) for f in fields)) for w in words))
         stmt = stmt.order_by(and_(*(Article.title.icontains(w, autoescape=True) for w in words)).desc())
     if sort == "popular":
-        stmt = stmt.where(Article.status == "ready", listeners > 0).order_by(listeners.desc())
+        stmt = stmt.where(listeners > 0).order_by(listeners.desc())
+    if view == "library":
+        stmt = stmt.order_by(func.coalesce(ListeningProgress.saved_at, Article.created_at).desc())
+    elif view == "history":
+        stmt = stmt.order_by(ListeningProgress.position_at.desc())
     rows = db.execute(stmt.order_by(Article.created_at.desc()).limit(limit)).all()
-    progress = {p.article_id: p for p in db.scalars(
-        select(ListeningProgress).where(ListeningProgress.user_id == user.id))}
-    return [_article_out(a, user, progress.get(a.id), n) for a, n in rows]
+    return [_article_out(a, user, p, n) for a, p, n in rows]
 
 
 class SubmitBody(BaseModel):
@@ -272,13 +300,11 @@ def _choose_provider(db: Session, user: User, wanted: str | None) -> str:
     return provider
 
 
-def _queue_job(
-    db: Session, article: Article, user: User, offline: bool, max_chapters: int | None, provider: str | None
-) -> Job:
+def _queue_job(db: Session, article: Article, user: User, offline: bool, provider: str | None) -> Job:
     s = get_settings()
     if _submitted_today(db, user) >= s.daily_limit:
         raise HTTPException(429, f"You've hit today's limit of {s.daily_limit} articles.")
-    options: dict[str, Any] = {"offline": offline, "max_chapters": max_chapters}
+    options: dict[str, Any] = {"offline": offline, "max_chapters": article.max_chapters}
     if not offline:
         options["provider"] = _choose_provider(db, user, provider)
     job = Job(article_id=article.id, user_id=user.id, options=options)
@@ -288,27 +314,54 @@ def _queue_job(
     return job
 
 
+def _find_submitted(db: Session, body: SubmitBody, url: str, user: User) -> Article | None:
+    """The article a submission would repeat, if there is one."""
+    same_url = select(Article).where(or_(Article.url == url, Article.final_url == url))
+    if body.max_chapters is None:
+        return db.scalar(same_url.where(Article.max_chapters.is_(None)))
+    # A quick test only repeats the same person's test with the same settings.
+    provider = None if body.offline else _choose_provider(db, user, body.provider)
+    tests = db.scalars(same_url.where(
+        Article.submitted_by == user.id, Article.max_chapters == body.max_chapters, Article.offline == body.offline))
+    for a in tests:
+        job = _latest_job(db, a.id)
+        if job is not None and job.options.get("provider") == provider:
+            return a
+    return None
+
+
 @app.post("/api/articles")
 def submit(body: SubmitBody, user: Me, db: DB) -> dict[str, Any]:
     try:
         url = normalize_url(body.url)
     except FetchError as e:
         raise HTTPException(422, str(e))
-    article = db.scalar(select(Article).where(or_(Article.url == url, Article.final_url == url)))
-    if article is not None and article.status in ("ready", "queued", "running"):
-        return {"article": _article_out(article, user), "existing": True}
+    article = _find_submitted(db, body, url, user)
+    existing = article is not None and article.status in ("ready", "queued", "running")
     if article is None:
-        article = Article(url=url, submitted_by=user.id)
+        article = Article(url=url, submitted_by=user.id, max_chapters=body.max_chapters)
         db.add(article)
         db.flush()
-    _queue_job(db, article, user, body.offline, body.max_chapters, body.provider)
+    if not existing:
+        _queue_job(db, article, user, body.offline, body.provider)
+    mine = _my_row(db, user, article.id)
+    mine.saved_at = mine.saved_at or now()
     db.commit()
-    return {"article": _article_out(article, user), "existing": False}
+    return {"article": _article_out(article, user, mine), "existing": existing}
 
 
 def _get_article(db: Session, article_id: uuid.UUID, user: User) -> Article:
+    """An article the user may see: their own, a finished shared one, or a
+    shared one still in progress that they also asked for."""
     a = db.get(Article, article_id)
-    if a is None or (a.status != "ready" and a.submitted_by != user.id):
+    if a is not None and a.submitted_by != user.id:
+        if a.max_chapters is not None:
+            a = None
+        elif a.status != "ready":
+            mine = db.get(ListeningProgress, (user.id, a.id))
+            if mine is None or mine.saved_at is None:
+                a = None
+    if a is None:
         raise HTTPException(404, "No such article.")
     return a
 
@@ -326,7 +379,6 @@ def get_article(article_id: uuid.UUID, user: Me, db: DB) -> dict[str, Any]:
 class RetryBody(BaseModel):
     offline: bool | None = None  # None: same as last time
     provider: str | None = None  # None: the one used last
-    max_chapters: int | None = Field(default=None, ge=1, le=200)
 
 
 @app.post("/api/articles/{article_id}/retry")
@@ -338,19 +390,26 @@ def retry(article_id: uuid.UUID, user: Me, db: DB, body: RetryBody = Body(defaul
     if a.status == "ready":
         raise HTTPException(409, "It's already done.")
     offline = a.offline if body.offline is None else body.offline
-    _queue_job(db, a, user, offline, body.max_chapters, body.provider)
+    _queue_job(db, a, user, offline, body.provider)
     db.commit()
     return _article_out(a, user)
 
 
 @app.delete("/api/articles/{article_id}", status_code=204)
 def delete_article(article_id: uuid.UUID, user: Me, db: DB) -> None:
-    """Whoever submitted an article can take it down (files included)."""
+    """Whoever submitted an article can take it down (files included), unless
+    someone else has it in their library."""
     a = _get_article(db, article_id, user)
     if a.submitted_by != user.id:
         raise HTTPException(403, "Only the person who added it can delete it.")
     if a.status == "running":
         raise HTTPException(409, "Wait for it to finish or fail first.")
+    others = db.scalar(select(func.count()).select_from(ListeningProgress).where(
+        ListeningProgress.article_id == a.id, ListeningProgress.user_id != user.id,
+        ListeningProgress.saved_at.is_not(None)))
+    if others:
+        raise HTTPException(409, "Someone else has this in their library, so it can't be deleted. "
+                                 "You can still remove it from yours.")
     shutil.rmtree(get_settings().work_root / str(a.id), ignore_errors=True)
     db.delete(a)
     db.commit()
@@ -383,19 +442,42 @@ def cover(article_id: uuid.UUID, user: Me, db: DB) -> FileResponse:
 
 class ProgressBody(BaseModel):
     position_seconds: float = Field(ge=0)
-    finished: bool = False
+    finished: bool = False  # played to the end; never un-marks an article as read
+    at: AwareDatetime | None = None  # when it was reached, for places saved while offline
 
 
 @app.put("/api/articles/{article_id}/progress", status_code=204)
 def save_progress(article_id: uuid.UUID, body: ProgressBody, user: Me, db: DB) -> None:
     a = _get_article(db, article_id, user)
-    p = db.get(ListeningProgress, (user.id, a.id))
-    if p is None:
-        p = ListeningProgress(user_id=user.id, article_id=a.id)
-        db.add(p)
-    p.position_seconds = body.position_seconds
-    p.finished = body.finished
-    p.updated_at = now()
+    p = _my_row(db, user, a.id)
+    at = min(body.at or now(), now())
+    # A place synced late must not overwrite a newer one from another device.
+    if p.position_at is None or at >= p.position_at:
+        p.position_seconds = body.position_seconds
+        p.position_at = at
+    if body.finished:
+        p.finished = True
+    if not p.listened and (body.finished or body.position_seconds >= LISTENED_SECONDS):
+        p.listened = True
+        # Once only, so taking it out of the library afterwards sticks.
+        p.saved_at = p.saved_at or now()
+    db.commit()
+
+
+class MineBody(BaseModel):
+    in_library: bool | None = None
+    finished: bool | None = None  # marked as read
+
+
+@app.patch("/api/articles/{article_id}/mine", status_code=204)
+def update_mine(article_id: uuid.UUID, body: MineBody, user: Me, db: DB) -> None:
+    """Put an article in or out of the user's library, or mark it read or unread."""
+    a = _get_article(db, article_id, user)
+    p = _my_row(db, user, a.id)
+    if body.in_library is not None:
+        p.saved_at = (p.saved_at or now()) if body.in_library else None
+    if body.finished is not None:
+        p.finished = body.finished
     db.commit()
 
 
