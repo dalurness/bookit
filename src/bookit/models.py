@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-BlockKind = Literal["heading", "paragraph", "list", "quote", "table", "code", "image"]
+BlockKind = Literal["heading", "paragraph", "list", "quote", "table", "code", "image", "interactive"]
 
 
 class Block(BaseModel):
@@ -23,6 +23,10 @@ class Block(BaseModel):
     src: str | None = None  # image URL
     alt: str | None = None
     caption: str | None = None
+    # interactive: labels and text of a widget, one per item; step/steps when
+    # it is a step-through demo whose page HTML holds only the current step.
+    step: int | None = None
+    steps: int | None = None
 
 
 class Metadata(BaseModel):
@@ -46,6 +50,7 @@ class ChapterStats(BaseModel):
     code_blocks: int
     tables: int
     images: int
+    interactive: int = 0  # widgets the listener cannot use
 
 
 class Chapter(BaseModel):

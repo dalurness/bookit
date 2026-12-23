@@ -113,3 +113,58 @@ def test_model_markers_get_their_own_paragraph():
     out = clean_narration("Intro text.\n[[section: Liveness]]\nMore text.")
     assert "\n\n[[section: Liveness]]\n\n" in out
     assert spoken_words(out) == 4
+
+
+_FILLER = "<p>" + "filler words here " * 120 + "</p>"
+
+
+def test_widgets_become_interactive_blocks():
+    html = (
+        "<html><head><title>T</title></head><body><article><h1>T</h1>"
+        "<section><div class='group'><h2>Pods</h2><button>Copy link</button></div>"
+        "<p>Try being the bad luck. Kill pods and watch it recover.</p>"
+        "<div class='widget'><p>Desired state vs reality</p><div><span>replicas: 3</span>"
+        "<button>reset</button></div><div>node-1</div><div>Click a pod to delete it.</div></div>"
+        "<p>Time is compressed.</p>"
+        "<figure><button>Copy</button><pre>kubectl get pods</pre></figure>"
+        + _FILLER
+        + "</section></article></body></html>"
+    )
+    ex = extract(html, "https://example.com/t")
+    kinds = [b.kind for b in ex.blocks]
+    assert kinds.count("interactive") == 1  # neither the heading link nor the code viewer
+    widget = next(b for b in ex.blocks if b.kind == "interactive")
+    assert widget.items == ["Desired state vs reality", "replicas: 3", "node-1", "Click a pod to delete it."]
+    assert widget.steps is None
+    assert ex.blocks[0] == Block(kind="heading", text="Pods", level=2)
+    assert any(b.kind == "code" for b in ex.blocks)
+
+
+def test_step_through_demo_records_its_step_count():
+    html = (
+        "<html><head><title>T</title></head><body><article><h1>T</h1><section>"
+        "<p>Here is the flow.</p><p>Follow along.</p>"
+        "<div><h3>Who does what</h3><pre>kind: Deployment</pre>"
+        "<div aria-live='polite'>kubectl turns the YAML into a request.</div>"
+        "<button title='Previous'>Prev</button><button title='Next'>Next</button>"
+        "<span>1<!-- --> / <!-- -->8</span></div>"
+        + _FILLER
+        + "</section></article></body></html>"
+    )
+    ex = extract(html, "https://example.com/t")
+    widget = next(b for b in ex.blocks if b.kind == "interactive")
+    assert (widget.step, widget.steps) == (1, 8)
+    assert "1 / 8" not in " ".join(widget.items)
+    # The code inside the demo is still a code block, right after it.
+    i = ex.blocks.index(widget)
+    assert ex.blocks[i + 1].kind == "code"
+    rendered = chapters.render([widget])
+    assert "only step 1 of 8" in rendered and rendered.endswith("[END INTERACTIVE DEMO]")
+    ch = chapters.split(ex.blocks, "T")[0]
+    assert ch.stats.interactive == 1 and chapters.heuristic_complexity(ch) == "dense"
+
+
+def test_pronunciations_are_fixed():
+    assert speech.normalize("Run kubectl get pods. Kubectl talks to etcd.") == (
+        "Run kube control get pods. kube control talks to et see dee."
+    )

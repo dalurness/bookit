@@ -23,6 +23,9 @@ def _words(text: str) -> int:
 def block_words(block: Block, include_code: bool = True) -> int:
     if block.kind == "code":
         return _words(block.text) if include_code else 0
+    if block.kind == "interactive":
+        # Widget labels become a walkthrough, not narration to keep word for word.
+        return sum(_words(i) for i in block.items) if include_code else 0
     if block.kind == "list":
         return sum(_words(i) for i in block.items)
     if block.kind == "table":
@@ -44,6 +47,7 @@ def _stats(blocks: list[Block]) -> ChapterStats:
         code_blocks=sum(b.kind == "code" for b in blocks),
         tables=sum(b.kind == "table" for b in blocks),
         images=sum(b.kind == "image" for b in blocks),
+        interactive=sum(b.kind == "interactive" for b in blocks),
     )
 
 
@@ -98,9 +102,9 @@ def split(blocks: list[Block], title: str) -> list[Chapter]:
 
 
 def heuristic_complexity(ch: Chapter) -> str:
-    """Dense chapters (code, tables, many images) go to the stronger model."""
+    """Dense chapters (code, tables, interactive demos, many images) go to the stronger model."""
     s = ch.stats
-    return "dense" if s.code_blocks or s.tables or s.images >= 2 else "plain"
+    return "dense" if s.code_blocks or s.tables or s.interactive or s.images >= 2 else "plain"
 
 
 def render(blocks: list[Block], image_descriptions: dict[str, str] | None = None) -> str:
@@ -131,4 +135,10 @@ def render(blocks: list[Block], image_descriptions: dict[str, str] | None = None
                 if desc:
                     parts.append(f"description: {desc}")
                 out.append("[IMAGE " + "; ".join(p for p in parts if p) + "]")
+            case "interactive":
+                head = "[INTERACTIVE DEMO"
+                if b.steps:
+                    head += f": a step-through; the page text holds only step {b.step} of {b.steps}"
+                body = "\n".join(f"- {i}" for i in b.items)
+                out.append(f"{head}]\n{body}\n[END INTERACTIVE DEMO]")
     return "\n\n".join(out)

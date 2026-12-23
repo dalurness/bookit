@@ -52,6 +52,63 @@ _DROP_XPATH = (
 )
 
 
+_CONTROLS = "self::button or self::input or self::select or self::textarea or @role='button' or @role='slider'"
+_STEP_COUNTER = re.compile(r"^\s*(\d+)\s*(?:/|of)\s*(\d+)\s*$")
+_STEP_BUTTON = re.compile(r"\b(next|prev|previous|play|step)\b", re.I)
+
+
+def _is_code_viewer(el: etree._Element) -> bool:
+    """Copy buttons and language tabs on a code block are not a widget."""
+    return any(a.tag == "figure" and a.find(".//pre") is not None for a in el.iterancestors())
+
+
+def _mark_widgets(tree: etree._Element) -> None:
+    """Tag interactive widgets so the rewrite can turn them into a spoken walkthrough.
+
+    A widget is the block that holds a control and sits directly in the
+    article's flow (its parent also holds paragraphs or headings). Without the
+    tag, a widget's labels ("node-1", "Click a pod to delete it") reach the
+    rewrite as if they were the author's prose.
+    """
+    roots: list[etree._Element] = []
+    for control in tree.xpath(f"//body//*[{_CONTROLS}]"):
+        if _is_code_viewer(control):
+            continue
+        root = control
+        for anc in control.iterancestors():
+            if anc.tag in ("article", "main", "body"):
+                break
+            parent = anc.getparent()
+            # The article's flow: a container holding several paragraphs. A
+            # widget's own caption <p> must not end the climb early.
+            if parent is not None and sum(c.tag == "p" for c in parent) >= 2:
+                root = anc
+                break
+        else:
+            continue
+        if root is control or any(root is r for r in roots):
+            continue
+        if root.tag in ("p", "header", "nav", "footer") or root.xpath(".//h1 | .//h2"):
+            continue  # "copy link" buttons next to a section heading, page chrome
+        if len(_WS.sub(" ", root.text_content()).split()) < 8:
+            continue
+        roots.append(root)
+    for root in roots:
+        root.set("data-bookit-widget", "1")
+        buttons = " ".join((b.get("title") or "") + " " + b.text_content() for b in root.xpath(".//button"))
+        if _STEP_BUTTON.search(buttons):
+            for leaf in root.iter():
+                # Comments don't count as children: React writes "1<!-- --> / <!-- -->8".
+                if not isinstance(leaf.tag, str) or any(isinstance(c.tag, str) for c in leaf):
+                    continue
+                m = _STEP_COUNTER.match("".join(leaf.itertext()))
+                if m and 0 < int(m.group(1)) < int(m.group(2)) <= 50:
+                    root.set("data-bookit-step", m.group(1))
+                    root.set("data-bookit-steps", m.group(2))
+                    leaf.drop_tree()  # the counter itself is not content
+                    break
+
+
 def _preclean(page_html: str) -> str:
     """Remove hidden and interactive elements and flatten inline formatting.
 
@@ -64,6 +121,7 @@ def _preclean(page_html: str) -> str:
         tree = lxml_html.fromstring(page_html)
     except (etree.ParserError, ValueError):
         return page_html
+    _mark_widgets(tree)
     for el in tree.xpath(_DROP_XPATH):
         parent = el.getparent()
         if parent is not None:
@@ -116,11 +174,40 @@ class _Walker:
         if sum(ch.isalnum() for ch in text) >= 2:  # skip icons and stray punctuation
             self.blocks.append(Block(kind="paragraph", text=text))
 
+    def widget(self, el: etree._Element) -> None:
+        """One interactive block for the widget's text; its code stays a code block."""
+        inner = _Walker(self.captions)
+        el.attrib.pop("data-bookit-widget")
+        inner.walk(el)
+        inner.flush()
+        items: list[str] = []
+        code: list[Block] = []
+        for b in inner.blocks:
+            if b.kind == "code":
+                code.append(b)
+            elif b.kind == "list":
+                items.extend(b.items)
+            elif b.kind == "table":
+                items.extend(" | ".join(r) for r in b.rows)
+            elif b.text:
+                items.append(b.text)
+        step, steps = el.get("data-bookit-step"), el.get("data-bookit-steps")
+        if items or code:
+            self.blocks.append(
+                Block(kind="interactive", items=items, step=int(step) if step else None,
+                      steps=int(steps) if steps else None)
+            )
+            self.blocks.extend(code)
+
     def walk(self, el: etree._Element) -> None:
         if not isinstance(el.tag, str):  # comments, processing instructions
             return
         tag = el.tag.lower()
         if tag in _SKIP:
+            return
+        if el.get("data-bookit-widget"):
+            self.flush()
+            self.widget(el)
             return
         if tag in _HEADINGS or el.get("role") == "heading":
             self.flush()
