@@ -17,7 +17,7 @@ RUN apt-get update \
 RUN pip install --no-cache-dir "uv>=0.11,<0.12"
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT=/app/.venv
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-dev --extra service --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev --extra service

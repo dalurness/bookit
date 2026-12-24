@@ -9,7 +9,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
-from urllib.request import getproxies
+from urllib.request import getproxies, proxy_bypass
 
 import httpx
 
@@ -36,11 +36,20 @@ def normalize_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path or "/", urlencode(query), ""))
 
 
+def _uses_proxy(url: str) -> bool:
+    parts = urlsplit(url)
+    proxies = getproxies()
+    return bool(proxies.get(parts.scheme) or proxies.get("all")) and not proxy_bypass(parts.hostname or "")
+
+
 def _check_public_host(url: str) -> list[str]:
     """Refuse hosts that resolve to private addresses. Returns the addresses.
 
     The fetcher runs inside the home network, so a URL pointing at 10.x, the
-    cluster, or loopback must never be fetched on a user's behalf.
+    cluster, or loopback must never be fetched on a user's behalf. A name that
+    does not resolve is refused too: connecting would look it up again, and
+    that answer would go unchecked. Returns no addresses only when a forward
+    proxy does the lookup.
     """
     host = urlsplit(url).hostname
     if not host:
@@ -50,6 +59,8 @@ def _check_public_host(url: str) -> list[str]:
     except socket.gaierror:
         # Behind a forward proxy the name may not resolve locally; the proxy
         # decides. Literal IPs are still checked below.
+        if not _uses_proxy(url):
+            raise FetchError(f"could not find {host}: check the link, or try again")
         infos = []
     addrs = {info[4][0] for info in infos}
     try:
@@ -70,7 +81,7 @@ def _pinned(url: str, addrs: list[str]) -> tuple[str, dict]:
     address for the check and a private one for the connection.
     """
     parts = urlsplit(url)
-    if not addrs or getproxies():  # a proxy does its own lookup
+    if _uses_proxy(url):  # it does its own lookup
         return url, {}
     ip = f"[{addrs[0]}]" if ":" in addrs[0] else addrs[0]
     port = f":{parts.port}" if parts.port else ""

@@ -224,3 +224,7 @@ The service tests need an empty Postgres database they may wipe:
 `BOOKIT_TEST_DATABASE_URL=postgresql+psycopg://bookit:bookit@localhost:5432/bookit_test uv run pytest`.
 With `BOOKIT_TEST_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY` and `_SECRET_KEY` set
 as well, they keep every file in that bucket instead of on disk. Run them both ways.
+
+## License
+
+[MIT](LICENSE).
