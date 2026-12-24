@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from bookit import chapters, speech
+from bookit import chapters, fetch, speech
 from bookit.extract import extract
 from bookit.fetch import FetchError, _check_public_host, normalize_url
 from bookit.llm import Call, Ledger, Router, load_config
@@ -86,6 +86,36 @@ def test_normalize_url_strips_tracking():
 def test_private_hosts_are_refused(url):
     with pytest.raises(FetchError):
         _check_public_host(url)
+
+
+def _no_lookup(host, port):
+    raise fetch.socket.gaierror("no such name")
+
+
+@pytest.mark.parametrize("proxies", [{}, {"no": "localhost"}, {"https": "http://proxy:3128"}])
+def test_a_name_that_does_not_resolve_is_refused(monkeypatch, proxies):
+    """The connection would look the name up again, and could be given a private address."""
+    monkeypatch.setattr(fetch, "getproxies", lambda: proxies)
+    monkeypatch.setattr(fetch.socket, "getaddrinfo", _no_lookup)
+    monkeypatch.setattr(fetch.httpx.Client, "get", lambda *a, **k: pytest.fail("connected without a checked address"))
+    with pytest.raises(FetchError, match="could not find"):
+        fetch.fetch("http://rebind.example/")
+
+
+def test_a_host_that_skips_the_proxy_is_still_checked(monkeypatch):
+    monkeypatch.setattr(fetch, "getproxies", lambda: {"http": "http://proxy:3128"})
+    monkeypatch.setattr(fetch, "proxy_bypass", lambda host: True)
+    monkeypatch.setattr(fetch.socket, "getaddrinfo", _no_lookup)
+    with pytest.raises(FetchError, match="could not find"):
+        _check_public_host("http://rebind.example/")
+
+
+def test_a_proxy_looks_names_up_itself(monkeypatch):
+    monkeypatch.setattr(fetch, "getproxies", lambda: {"http": "http://proxy:3128"})
+    monkeypatch.setattr(fetch, "proxy_bypass", lambda host: False)
+    monkeypatch.setattr(fetch.socket, "getaddrinfo", _no_lookup)
+    url = "http://site.example/"
+    assert fetch._pinned(url, _check_public_host(url)) == (url, {})
 
 
 def test_ledger_prices_and_budget():
@@ -198,8 +228,6 @@ def test_an_image_the_provider_cannot_use_is_skipped(tmp_path, monkeypatch):
 
 def test_pages_are_fetched_from_the_address_that_was_checked(monkeypatch):
     import httpx
-
-    from bookit import fetch
 
     seen = []
 
