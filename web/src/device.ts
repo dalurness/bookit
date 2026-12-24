@@ -4,6 +4,7 @@
 import type { Me } from "./api";
 import { removeAllDownloads } from "./downloads";
 import { clearPlaces, syncPlaces } from "./progress";
+import { forgetQueue } from "./queue";
 
 const KEY = "bookit.me";
 
@@ -18,6 +19,7 @@ export function rememberedMe(): Me | undefined {
 export async function forgetDevice(): Promise<void> {
   localStorage.removeItem(KEY);
   clearPlaces();
+  forgetQueue();
   await removeAllDownloads();
 }
 

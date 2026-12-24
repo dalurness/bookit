@@ -94,6 +94,12 @@ export type ArticleDetail = Article & {
   all_versions?: Version[]; // this one first
   remaining?: Estimate | null;
 };
+/** What the player needs to know about an article. */
+export type Playable = Article & { chapters: Chapter[] };
+export type QueueItem = Playable & {
+  queued_at: string;
+  position_at: string | null; // when position_seconds was reached
+};
 export type Provider = {
   id: string;
   label: string;
@@ -156,7 +162,7 @@ export const api = {
   article: (id: string) => request<ArticleDetail>("GET", `/api/articles/${id}`),
   scan: (url: string) => request<Scan>("POST", "/api/scans", { url }),
   estimate: (scanId: string, max_chapters: number) => request<Scan>("GET", `/api/scans/${scanId}?max_chapters=${max_chapters}`),
-  submit: (body: { url: string; scan_id: string; offline: boolean; provider: string | null; max_chapters: number | null; max_usd: number | null; new_version: boolean }) =>
+  submit: (body: { url: string; scan_id: string; offline: boolean; provider: string | null; max_chapters: number | null; max_usd: number | null; new_version: boolean; queue: boolean }) =>
     request<{ article: Article; existing: boolean }>("POST", "/api/articles", body),
   retry: (id: string, how: { offline?: boolean; provider?: string; max_usd?: number }) =>
     request<Article>("POST", `/api/articles/${id}/retry`, how),
@@ -167,6 +173,10 @@ export const api = {
     request<void>("PUT", `/api/articles/${id}/progress`, place),
   updateMine: (id: string, change: { in_library?: boolean; finished?: boolean }) =>
     request<void>("PATCH", `/api/articles/${id}/mine`, change),
+  queue: () => request<QueueItem[]>("GET", "/api/queue"),
+  /** Adds or moves an article: in front of `before`, or to the end. */
+  placeInQueue: (id: string, before: string | null) => request<void>("PUT", `/api/queue/${id}`, { before }),
+  removeFromQueue: (id: string) => request<void>("DELETE", `/api/queue/${id}`),
 };
 
 export const audioUrl = (id: string) => `/api/articles/${id}/audio`;

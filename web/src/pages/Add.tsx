@@ -55,6 +55,7 @@ function Scanned({ scan, url }: { scan: Scan; url: string }) {
   const [picked, setPicked] = useState<string | null>(null); // a provider, or "offline"
   const [quick, setQuick] = useState(false);
   const [chapters, setChapters] = useState(2);
+  const [queue, setQueue] = useState(() => localStorage.getItem("bookit.addToQueue") !== "no");
   const [typed, setTyped] = useState<string | null>(null);
 
   const validTest = quick && chapters >= 1 && chapters <= 200;
@@ -82,10 +83,12 @@ function Scanned({ scan, url }: { scan: Scan; url: string }) {
         max_chapters: quick ? chapters : null,
         max_usd: provider ? Number(limit) : null,
         new_version: again && !quick,
+        queue,
       }),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["articles"] });
       qc.invalidateQueries({ queryKey: ["me"] });
+      qc.invalidateQueries({ queryKey: ["queue"] });
       navigate(`/a/${res.article.id}`);
     },
   });
@@ -168,6 +171,19 @@ function Scanned({ scan, url }: { scan: Scan; url: string }) {
             </label>
             {quick && <p className="mt-1 text-xs text-stone-500">Quick tests are private: only you see them, and they don't replace the full article.</p>}
           </div>
+
+          <label className="flex items-center gap-3 text-sm text-stone-300">
+            <input
+              type="checkbox"
+              checked={queue}
+              onChange={(e) => {
+                setQueue(e.target.checked);
+                localStorage.setItem("bookit.addToQueue", e.target.checked ? "yes" : "no");
+              }}
+              className="h-4 w-4 accent-amber-500"
+            />
+            Add it to my listening queue
+          </label>
 
           {provider && <LimitInput value={limit} onChange={setTyped} />}
 

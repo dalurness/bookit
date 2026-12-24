@@ -3,6 +3,7 @@ import { Link, NavLink } from "react-router";
 import { ApiError, formatDuration, type Article } from "./api";
 import { Cover } from "./Cover";
 import { useDownloads } from "./downloads";
+import { QueueToggle, useQueue } from "./queue";
 
 // The pieces the library, discover, history and downloads pages share.
 
@@ -32,11 +33,13 @@ export function LoadError({ error }: { error: Error }) {
 }
 
 export function LibraryTabs() {
+  const queued = useQueue().items?.length;
   const tab = ({ isActive }: { isActive: boolean }) =>
     `border-b-2 px-1 pb-2 text-sm ${isActive ? "border-amber-500 text-white" : "border-transparent text-stone-400 hover:text-white"}`;
   return (
     <nav className="flex gap-5 border-b border-white/5">
       <NavLink to="/" end className={tab}>Library</NavLink>
+      <NavLink to="/queue" className={tab}>Queue{queued ? ` (${queued})` : ""}</NavLink>
       <NavLink to="/history" className={tab}>History</NavLink>
       <NavLink to="/downloads" className={tab}>Downloads</NavLink>
     </nav>
@@ -52,7 +55,7 @@ export function Grid({ articles, showListeners = false }: { articles: Article[];
   return (
     <ul className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
       {articles.map((a) => (
-        <li key={a.id}>
+        <li key={a.id} className="relative">
           <Link to={`/a/${a.id}`} className="group block">
             <Cover article={a} className="transition group-hover:brightness-110" />
             {started(a) && (
@@ -71,6 +74,10 @@ export function Grid({ articles, showListeners = false }: { articles: Article[];
             )}
             <Marks article={a} downloaded={downloaded.has(a.id)} />
           </Link>
+          {/* Over the corner of the cover, which is as tall as it is wide. */}
+          <div className="pointer-events-none absolute inset-x-0 top-0 flex aspect-square items-end justify-end p-1.5">
+            <QueueToggle article={a} className="pointer-events-auto" />
+          </div>
         </li>
       ))}
     </ul>

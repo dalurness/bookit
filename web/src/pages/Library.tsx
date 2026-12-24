@@ -36,7 +36,7 @@ export function LibraryPage() {
 
       {pending.length > 0 && (
         <section>
-          <SectionTitle>Your queue</SectionTitle>
+          <SectionTitle>Being made</SectionTitle>
           <ul className="divide-y divide-white/5 rounded-xl bg-white/[0.03]">
             {pending.map((a) => (
               <li key={a.id}>

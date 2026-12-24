@@ -5,6 +5,7 @@ import { Cover } from "../Cover";
 import { ContinueWork, WorkProgress } from "../work";
 import { andList, creditLine, VersionList } from "../versions";
 import { cancelDownload, download, downloadsSupported, formatBytes, removeDownload, savedArticle, updateSaved, useDownloads } from "../downloads";
+import { QueueButton } from "../queue";
 import { ChapterList, PlayIcon, resumePoint, usePlayer } from "../player";
 import { withLocalPlace, withUnsentPlace } from "../progress";
 
@@ -41,6 +42,7 @@ function ArticleView({ a }: { a: ArticleDetail }) {
     mutationFn: () => api.remove(a.id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["articles"] });
+      qc.invalidateQueries({ queryKey: ["queue"] });
       if (downloadsSupported) void removeDownload(a.id);
       navigate("/");
     },
@@ -51,6 +53,7 @@ function ArticleView({ a }: { a: ArticleDetail }) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["article", a.id] });
       qc.invalidateQueries({ queryKey: ["articles"] });
+      qc.invalidateQueries({ queryKey: ["queue"] }); // reading an article takes it out
     },
   });
 
@@ -96,6 +99,7 @@ function ArticleView({ a }: { a: ArticleDetail }) {
                 <PlayIcon playing={isCurrent && player.playing} className="h-5 w-5" />
                 {isCurrent && player.playing ? "Pause" : resumeAt && !isCurrent ? "Resume" : "Play"}
               </button>
+              <QueueButton article={a} className={SECONDARY} />
               <DownloadButton a={a} />
               {!a.max_chapters && (
                 <button onClick={() => mine.mutate({ in_library: !a.in_library })} disabled={mine.isPending} className={SECONDARY}>
@@ -105,6 +109,11 @@ function ArticleView({ a }: { a: ArticleDetail }) {
               <button onClick={() => mine.mutate({ finished: !a.finished })} disabled={mine.isPending} className={SECONDARY}>
                 {a.finished ? "✓ Read · mark unread" : "Mark as read"}
               </button>
+            </div>
+          )}
+          {a.status !== "ready" && (
+            <div className="flex flex-wrap items-center gap-3 pt-2">
+              <QueueButton article={a} className={SECONDARY} />
             </div>
           )}
           {mine.error && <p className="text-sm text-red-400">Couldn't save that: {mine.error.message}</p>}
