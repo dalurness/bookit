@@ -108,7 +108,7 @@ Each AI provider has a light and a strong model:
 | Provider | Light | Strong | Key for the command line |
 | --- | --- | --- | --- |
 | Anthropic (default) | `claude-haiku-5-5` | `claude-sonnet-5-5` | `ANTHROPIC_API_KEY` |
-| OpenAI | `gpt-6-luna` | `gpt-6.2-sol` | `OPENAI_API_KEY` |
+| OpenAI | `gpt-6-luna` | `gpt-6.1-terra` | `OPENAI_API_KEY` |
 | Google Gemini | `gemini-3.5-flash-lite` | `gemini-helium` | `GEMINI_API_KEY` |
 | xAI Grok | `grok-4.3` | `grok-4.7` | `XAI_API_KEY` |
 | OpenRouter | `anthropic/claude-haiku-5.5` | `anthropic/claude-sonnet-5.5` | `OPENROUTER_API_KEY` |

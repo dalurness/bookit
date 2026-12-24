@@ -236,9 +236,9 @@ def test_router_resolves_tiers_and_counts_cost(server):
     ledger = Ledger(budget_usd=1)
     router = Router(load_config(), ledger, "openai", api_key="k" * 20)
     assert router.complete("adapt_plain", ["sys"], "text") == (ANSWER, "gpt-6-luna")
-    assert router.complete("adapt_plain", ["sys"], "text", model="strong")[1] == "gpt-6.2-sol"
-    # 600 in, 300 cached, 100 written, 50 out at gpt-6.2-sol's rates.
-    assert ledger.calls[1].usd == pytest.approx((600 * 2 + 300 * 0.10 + 100 * 2.5 + 50 * 10) / 1e6)
+    assert router.complete("adapt_plain", ["sys"], "text", model="strong")[1] == "gpt-6.1-terra"
+    # 600 in, 300 cached, 100 written, 50 out at gpt-6.1-terra's rates.
+    assert ledger.calls[1].usd == pytest.approx((600 * 1 + 300 * 0.05 + 100 * 1.25 + 50 * 5) / 1e6)
 
     server.reply = (200, REPLIES["openrouter"])
     router = Router(load_config(), ledger, "openrouter", api_key="k" * 20)
