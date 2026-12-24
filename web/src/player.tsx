@@ -1,8 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { audioUrl, clock, coverUrl, type Article, type ArticleDetail, type Chapter } from "./api";
+import { Link } from "react-router";
+import { audioUrl, clock, coverUrl, type Article, type Chapter, type Playable } from "./api";
 import { Cover } from "./Cover";
+import { useDownloads } from "./downloads";
 import { savePlace } from "./progress";
+import { playable, readQueue, useQueue, useQueueActions } from "./queue";
 
 // One <audio> element for the whole app, so playback continues while the
 // listener browses. Lock-screen controls come from the Media Session API.
@@ -11,14 +14,17 @@ const SPEEDS = [0.8, 1, 1.15, 1.3, 1.5, 1.75, 2, 2.5];
 const SLEEP_OPTIONS = [0, 15, 30, 45, 60];
 
 type PlayerState = {
-  article: ArticleDetail | null;
+  article: Playable | null;
+  upNext: Playable | undefined; // plays by itself after this one
   playing: boolean;
   time: number;
   duration: number;
   rate: number;
   sleepAt: number | null; // epoch ms
   expanded: boolean;
-  play: (article: ArticleDetail, at?: number) => void;
+  play: (article: Playable, at?: number) => void;
+  /** Goes to the next article now, keeping this one for the end of the queue. */
+  playNext: () => void;
   toggle: () => void;
   seek: (t: number) => void;
   skip: (delta: number) => void;
@@ -58,7 +64,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     audio.current.crossOrigin = "anonymous";
   }
   const qc = useQueryClient();
-  const [article, setArticle] = useState<ArticleDetail | null>(null);
+  const [article, setArticle] = useState<Playable | null>(null);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -66,10 +72,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [sleepAt, setSleepAt] = useState<number | null>(null);
   const [expanded, setExpanded] = useState(false);
   const lastSaved = useRef(0);
+  const loaded = useRef<Playable | null>(null); // what the audio element holds, ahead of rendering
+  const { saved: downloads } = useDownloads();
+  const { place } = useQueueActions();
+  useQueue(); // keeps it up to date while something plays, whatever page is open
+
+  // The first article in the queue that can play now: without a connection,
+  // only downloads can.
+  const findNext = useCallback(
+    (after: string | undefined) => {
+      const { items, offline } = readQueue(qc);
+      const connected = navigator.onLine && !offline;
+      return items.find((a) => a.id !== after && playable(a) && (connected || downloads.some((d) => d.article.id === a.id)));
+    },
+    [qc, downloads],
+  );
 
   const save = useCallback(
     (force = false) => {
       const el = audio.current;
+      const article = loaded.current;
       if (!el || !article) return;
       const now = Date.now();
       if (!force && now - lastSaved.current < 10_000) return;
@@ -79,9 +101,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (!force) return;
         qc.invalidateQueries({ queryKey: ["articles"] });
         qc.invalidateQueries({ queryKey: ["article", article.id] });
+        if (finished) qc.invalidateQueries({ queryKey: ["queue"] });
       });
     },
-    [article, qc],
+    [qc],
   );
 
   useEffect(() => {
@@ -100,23 +123,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     el.addEventListener("timeupdate", onTime);
     el.addEventListener("play", onPlay);
     el.addEventListener("pause", onPause);
-    el.addEventListener("ended", onPause);
     el.addEventListener("loadedmetadata", onMeta);
     return () => {
       el.removeEventListener("timeupdate", onTime);
       el.removeEventListener("play", onPlay);
       el.removeEventListener("pause", onPause);
-      el.removeEventListener("ended", onPause);
       el.removeEventListener("loadedmetadata", onMeta);
     };
   }, [save]);
 
   const play = useCallback(
-    (a: ArticleDetail, at?: number) => {
+    (a: Playable, at?: number) => {
       const el = audio.current;
       if (!el) return;
-      if (!article || article.id !== a.id) {
-        if (article) save(true);
+      if (loaded.current?.id !== a.id) {
+        if (loaded.current && !el.ended) save(true);
+        loaded.current = a;
         el.src = audioUrl(a.id);
         const start = at ?? resumePoint(a);
         el.currentTime = start;
@@ -128,9 +150,34 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       el.playbackRate = rate;
       el.play().catch(() => {});
+      // What is playing leads the queue, so it is what Play resumes next time.
+      const { items } = readQueue(qc);
+      if (items.some((x) => x.id === a.id) && items[0].id !== a.id) place(a, items[0].id);
     },
-    [article, rate, save],
+    [rate, save, qc, place],
   );
+
+  const playNext = useCallback(() => {
+    const now = loaded.current;
+    const next = findNext(now?.id);
+    if (!next) return;
+    if (now && readQueue(qc).items.some((a) => a.id === now.id)) place(now);
+    play(next);
+  }, [findNext, place, play, qc]);
+
+  // Straight from the event, without waiting for anything: phones only let a
+  // page with the screen off go on playing if the next audio starts at once.
+  useEffect(() => {
+    const el = audio.current;
+    if (!el) return;
+    const onEnded = () => {
+      save(true);
+      const next = findNext(loaded.current?.id);
+      if (next) play(next);
+    };
+    el.addEventListener("ended", onEnded);
+    return () => el.removeEventListener("ended", onEnded);
+  }, [save, findNext, play]);
 
   const toggle = useCallback(() => {
     const el = audio.current;
@@ -219,7 +266,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [save]);
 
   return (
-    <Ctx.Provider value={{ article, playing, time, duration, rate, sleepAt, expanded, play, toggle, seek, skip, setRate, setSleep, setExpanded }}>
+    <Ctx.Provider value={{ article, upNext: article ? findNext(article.id) : undefined, playNext, playing, time, duration, rate, sleepAt, expanded, play, toggle, seek, skip, setRate, setSleep, setExpanded }}>
       {children}
     </Ctx.Provider>
   );
@@ -304,8 +351,8 @@ export function FullPlayer() {
       {showChapters ? (
         <ChapterList article={a} current={p.time} onJump={(t) => { p.seek(t); setShowChapters(false); }} className="mx-auto max-w-2xl flex-1 px-2 pb-6" />
       ) : (
-        <div className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center gap-6 px-6">
-          <Cover article={a} className="mx-auto w-full max-w-[18rem] shadow-2xl" />
+        <div className="mx-auto flex min-h-0 w-full max-w-md flex-1 flex-col justify-center-safe gap-5 overflow-y-auto px-6 pb-3">
+          <Cover article={a} className="mx-auto w-full max-w-[min(18rem,30dvh)] shrink-0 shadow-2xl" />
           <div className="text-center">
             <h2 className="line-clamp-2 text-lg font-semibold">{a.title}</h2>
             <p className="mt-1 truncate text-sm text-stone-400">{a.author || a.site_name}</p>
@@ -359,13 +406,22 @@ export function FullPlayer() {
               </select>
             </label>
           </div>
+          {p.upNext && (
+            <div className="flex items-center rounded-xl bg-white/5 text-sm">
+              <Link to="/queue" onClick={() => p.setExpanded(false)} className="min-w-0 flex-1 px-4 py-2.5">
+                <span className="block text-xs text-stone-400">Up next in your queue</span>
+                <span className="block truncate font-medium">{p.upNext.title}</span>
+              </Link>
+              <button onClick={p.playNext} className="shrink-0 px-4 py-3 text-amber-400 hover:text-amber-300">Play now</button>
+            </div>
+          )}
         </div>
       )}
     </div>
   );
 }
 
-export function ChapterList({ article, current, onJump, className = "" }: { article: ArticleDetail; current: number; onJump: (t: number) => void; className?: string }) {
+export function ChapterList({ article, current, onJump, className = "" }: { article: Playable; current: number; onJump: (t: number) => void; className?: string }) {
   const ci = current < 0 ? -1 : chapterAt(article.chapters, current);
   return (
     <ol className={`w-full overflow-y-auto ${className}`}>

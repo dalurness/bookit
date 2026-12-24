@@ -136,7 +136,7 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   `BOOKIT_SECRET_KEY` (or a generated `secret.key` in the data directory). The
   worker decrypts one only for the length of that user's job. An article
   submitted without AI needs no key.
-- **Queue**: the `jobs` table. Workers claim jobs with
+- **Work queue**: the `jobs` table. Workers claim jobs with
   `SELECT … FOR UPDATE SKIP LOCKED`, keep a heartbeat, and requeue jobs whose
   worker died. Each article has its own work directory, so a retry resumes at
   the first unfinished stage instead of paying for earlier ones again.
@@ -160,6 +160,12 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   listened to for 30 seconds. Removing an article from it keeps the listening
   history, place and read mark. An article can't be deleted while it is in
   someone else's library, or when someone else paid for part of it.
+- **Listening queue**: each user's own list of what to play next, kept on the
+  server. When one article ends, the next that has audio starts by itself. An
+  article leaves the queue when it is finished or marked read; one started from
+  the queue moves to its top, and one skipped goes to its end. Articles can be
+  queued while they are still being made. Without a connection the last known
+  queue is shown, and only downloads in it play.
 - **Discovery**: the Discover page shows the most listened-to and the most
   recently added articles. Popularity is the number of different people who
   listened for at least 30 seconds. Search covers titles, topics, authors,

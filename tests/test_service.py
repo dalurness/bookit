@@ -105,7 +105,7 @@ def test_everything_needs_sign_in(clean):
     from bookit.service.api import app
 
     client = TestClient(app)
-    for path in ("/api/me", "/api/articles"):
+    for path in ("/api/me", "/api/articles", "/api/queue"):
         assert client.get(path).status_code == 401
 
 
@@ -404,6 +404,74 @@ def test_library_history_and_read_marks(clean):
     progress(two, 88, at=(db.now() + timedelta(hours=1)).isoformat())  # a fast clock
     progress(two, 99)
     assert get(two)["position_seconds"] == 99
+
+
+def test_listening_queue(clean):
+    from datetime import timedelta
+
+    from bookit.service import db
+    from bookit.service.db import Article, User
+
+    a, b = sign_in("a@example.com"), sign_in("b@example.com")
+    with db.session() as s:
+        owner = s.query(User).filter_by(email="b@example.com").one().id
+        arts = [Article(url=f"https://example.com/{n}", status="ready", title=n, submitted_by=owner,
+                        duration_seconds=100, chapters=[{"title": n, "start": 0, "end": 100, "sections": []}])
+                for n in ("one", "two", "three")]
+        secret = Article(url="https://example.com/t", status="ready", max_chapters=1, submitted_by=owner)
+        s.add_all([*arts, secret])
+        s.commit()
+        one, two, three = (str(x.id) for x in arts)
+        hidden = str(secret.id)
+
+    def queue(client=a):
+        return [x["id"] for x in client.get("/api/queue").json()]
+
+    def place(article, before=None):
+        return a.put(f"/api/queue/{article}", json={"before": before}).status_code
+
+    assert queue() == []
+    assert [place(x) for x in (one, two, three)] == [204] * 3
+    assert queue() == [one, two, three] and queue(b) == []
+    assert a.get("/api/queue").json()[0]["chapters"][0]["title"] == "one"
+    assert place(hidden) == 404  # someone else's quick test
+
+    # Moving: to the front, to the end, and next to one that has left.
+    place(three, before=one)
+    assert queue() == [three, one, two]
+    place(three)
+    assert queue() == [one, two, three]
+    place(one, before=hidden)
+    assert queue() == [two, three, one]
+    place(one, before=one)
+    assert queue() == [two, three, one]
+
+    # Being queued by someone keeps an article from being deleted, but doesn't fill their library.
+    assert b.delete(f"/api/articles/{two}").status_code == 409
+    assert a.get("/api/articles?view=library").json() == []
+
+    # Listening partway keeps it; finishing it, or marking it read, takes it out.
+    a.put(f"/api/articles/{two}/progress", json={"position_seconds": 50})
+    assert queue() == [two, three, one]
+    a.put(f"/api/articles/{two}/progress", json={"position_seconds": 100, "finished": True})
+    assert queue() == [three, one]
+    a.patch(f"/api/articles/{three}/mine", json={"finished": True})
+    assert queue() == [one]
+
+    # A finish synced late doesn't undo queueing it again afterwards.
+    place(two)
+    earlier = (db.now() - timedelta(hours=1)).isoformat()
+    a.put(f"/api/articles/{two}/progress", json={"position_seconds": 100, "finished": True, "at": earlier})
+    assert queue() == [one, two]
+    assert a.delete(f"/api/queue/{one}").status_code == 204 and queue() == [two]
+    assert a.delete(f"/api/queue/{one}").status_code == 204
+
+    # Adding a link can queue it before there is anything to play.
+    new = a.post("/api/articles", json={"url": ARTICLE_URL, "offline": True, "queue": True}).json()["article"]["id"]
+    assert queue() == [two, new] and a.get("/api/queue").json()[1]["status"] == "queued"
+    place(new, before=two)
+    a.post("/api/articles", json={"url": ARTICLE_URL, "offline": True, "queue": True})
+    assert queue() == [new, two]  # adding it again leaves it where it is
 
 
 def test_worker_uses_the_submitters_key(clean, monkeypatch):

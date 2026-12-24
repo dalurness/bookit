@@ -9,6 +9,7 @@ import { DiscoverPage } from "./pages/Discover";
 import { DownloadsPage } from "./pages/Downloads";
 import { HistoryPage } from "./pages/History";
 import { LibraryPage } from "./pages/Library";
+import { QueuePage } from "./pages/Queue";
 import { AddPage } from "./pages/Add";
 import { ArticlePage } from "./pages/Article";
 import { SettingsPage } from "./pages/Settings";
@@ -28,7 +29,10 @@ export function App() {
   const confirmed = me.isFetchedAfterMount && me.isSuccess ? me.data : undefined;
   useEffect(() => {
     // First load, and again whenever the connection comes back.
-    if (confirmed) void confirmMe(confirmed).then(() => qc.invalidateQueries({ queryKey: ["articles"] }));
+    if (confirmed) void confirmMe(confirmed).then(() => {
+      qc.invalidateQueries({ queryKey: ["articles"] });
+      qc.invalidateQueries({ queryKey: ["queue"] });
+    });
   }, [confirmed, qc]);
 
   if (location.pathname === "/login") return <LoginPage />;
@@ -42,6 +46,7 @@ export function App() {
         <Routes>
           <Route path="/" element={<LibraryPage />} />
           <Route path="/discover" element={<DiscoverPage />} />
+          <Route path="/queue" element={<QueuePage />} />
           <Route path="/history" element={<HistoryPage />} />
           <Route path="/downloads" element={<DownloadsPage />} />
           <Route path="/add" element={<AddPage />} />
@@ -68,7 +73,7 @@ function Shell({ offline, children }: { offline: boolean; children: React.ReactN
           <Link to="/" className="mr-auto flex items-center gap-2 text-lg font-bold tracking-tight">
             <img src="/icon.svg" alt="" className="h-7 w-7" /> <span className="max-sm:sr-only">Bookit</span>
           </Link>
-          <NavLink to="/" className={() => tab({ isActive: ["/", "/history", "/downloads"].includes(pathname) })}>Library</NavLink>
+          <NavLink to="/" className={() => tab({ isActive: ["/", "/queue", "/history", "/downloads"].includes(pathname) })}>Library</NavLink>
           <NavLink to="/discover" className={tab}>Discover</NavLink>
           <NavLink to="/settings" className={tab}>Settings</NavLink>
           <Link to="/add" className="ml-1 rounded-full bg-amber-500 px-3.5 py-1.5 text-sm font-semibold text-stone-950 hover:bg-amber-400">

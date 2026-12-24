@@ -154,7 +154,7 @@ class Job(Base):
 
 class ListeningProgress(Base):
     """What one user has done with one article: their place in it, whether it
-    is marked read, and whether it is in their library."""
+    is marked read, and whether it is in their library and listening queue."""
 
     __tablename__ = "listening_progress"
 
@@ -165,6 +165,8 @@ class ListeningProgress(Base):
     finished: Mapped[bool] = mapped_column(default=False)  # read: played to the end, or marked by hand
     listened: Mapped[bool] = mapped_column(default=False, server_default=false())  # long enough to count
     saved_at: Mapped[datetime | None]  # in the user's library since; None: not in it
+    queue_position: Mapped[int | None] = mapped_column(Integer)  # lowest plays first; None: not in the queue
+    queued_at: Mapped[datetime | None]
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=now)
 
 

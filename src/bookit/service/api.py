@@ -399,6 +399,7 @@ class SubmitBody(BaseModel):
     scan_id: uuid.UUID | None = None  # narrate the text that was scanned
     max_usd: Limit = None  # stop once this much is spent; None: the server's default
     new_version: bool = False  # make another one even if the page has been narrated
+    queue: bool = False  # also put it at the end of the user's listening queue
 
 
 def _choose_provider(db: Session, user: User, wanted: str | None) -> str:
@@ -490,15 +491,21 @@ def _submit(body: SubmitBody, user: User, db: Session, scanned: Path | None) -> 
         _queue_job(db, article, user, body.offline, body.provider, body.max_usd)
     mine = _my_row(db, user, article.id)
     mine.saved_at = mine.saved_at or now()
+    if body.queue and mine.queue_position is None:
+        _place_in_queue(db, user, article.id, None)
     db.commit()
     return {"article": _article_out(article, user, mine), "existing": existing}
 
 
+def _kept():
+    """SQL: rows of people who have the article in their library or queue."""
+    return or_(ListeningProgress.saved_at.is_not(None), ListeningProgress.queue_position.is_not(None))
+
+
 def _get_article(db: Session, article_id: uuid.UUID, user: User, lock: bool = False) -> Article:
     """An article the user may see: their own, or a shared one that is in
-    their library, finished, being made, or has work someone could continue."""
-    saved = select(ListeningProgress.article_id).where(
-        ListeningProgress.user_id == user.id, ListeningProgress.saved_at.is_not(None))
+    their library or queue, finished, being made, or has work someone could continue."""
+    saved = select(ListeningProgress.article_id).where(ListeningProgress.user_id == user.id, _kept())
     stmt = select(Article).where(Article.id == article_id, or_(
         Article.submitted_by == user.id, worth_showing(),
         and_(Article.max_chapters.is_(None), Article.id.in_(saved))))
@@ -575,7 +582,7 @@ def cancel(article_id: uuid.UUID, user: Me, db: DB) -> None:
 @app.delete("/api/articles/{article_id}", status_code=204)
 def delete_article(article_id: uuid.UUID, user: Me, db: DB) -> None:
     """Whoever submitted an article can take it down (files included), unless
-    someone else has it in their library."""
+    someone else has it in their library or queue."""
     a = _get_article(db, article_id, user)
     if a.submitted_by != user.id:
         raise HTTPException(403, "Only the person who added it can delete it.")
@@ -587,10 +594,9 @@ def delete_article(article_id: uuid.UUID, user: Me, db: DB) -> None:
         raise HTTPException(409, "Someone else paid for part of this, so it can't be deleted. "
                                  "You can still remove it from your library.")
     others = db.scalar(select(func.count()).select_from(ListeningProgress).where(
-        ListeningProgress.article_id == a.id, ListeningProgress.user_id != user.id,
-        ListeningProgress.saved_at.is_not(None)))
+        ListeningProgress.article_id == a.id, ListeningProgress.user_id != user.id, _kept()))
     if others:
-        raise HTTPException(409, "Someone else has this in their library, so it can't be deleted. "
+        raise HTTPException(409, "Someone else has this in their library or queue, so it can't be deleted. "
                                  "You can still remove it from yours.")
     store.delete(store.article(a.id))
     db.delete(a)
@@ -628,6 +634,9 @@ def save_progress(article_id: uuid.UUID, body: ProgressBody, user: Me, db: DB) -
         p.position_at = at
     if body.finished:
         p.finished = True
+        # Unless it was queued again after a finish that is only synced now.
+        if p.queued_at is None or at >= p.queued_at:
+            _leave_queue(p)
     if not p.listened and (body.finished or body.position_seconds >= LISTENED_SECONDS):
         p.listened = True
         # Once only, so taking it out of the library afterwards sticks.
@@ -649,7 +658,70 @@ def update_mine(article_id: uuid.UUID, body: MineBody, user: Me, db: DB) -> None
         p.saved_at = (p.saved_at or now()) if body.in_library else None
     if body.finished is not None:
         p.finished = body.finished
+        if body.finished:
+            _leave_queue(p)
     db.commit()
+
+
+# --- the listening queue --------------------------------------------------------
+
+
+def _leave_queue(p: ListeningProgress) -> None:
+    p.queue_position = p.queued_at = None
+
+
+def _place_in_queue(db: Session, user: User, article_id: uuid.UUID, before: uuid.UUID | None) -> None:
+    """Add an article to the user's queue, or move it: in front of `before`, or
+    to the end if that is None or has left the queue in the meantime."""
+    # One change at a time per user, so two devices can't hand out the same position.
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"queue:{user.id}"))))
+    mine = _my_row(db, user, article_id)
+    others = db.scalars(
+        select(ListeningProgress)
+        .where(ListeningProgress.user_id == user.id, ListeningProgress.queue_position.is_not(None),
+               ListeningProgress.article_id != article_id)
+        .order_by(ListeningProgress.queue_position)
+    ).all()
+    at = next((i for i, p in enumerate(others) if p.article_id == before), len(others))
+    for i, p in enumerate([*others[:at], mine, *others[at:]]):
+        p.queue_position = i
+    mine.queued_at = mine.queued_at or now()
+
+
+@app.get("/api/queue")
+def get_queue(user: Me, db: DB) -> list[dict[str, Any]]:
+    """What the user wants to listen to, next first. Chapters are included so
+    the app can go from one article to the next without asking for anything."""
+    rows = db.execute(
+        select(Article, ListeningProgress)
+        .join(ListeningProgress, ListeningProgress.article_id == Article.id)
+        .where(ListeningProgress.user_id == user.id, ListeningProgress.queue_position.is_not(None))
+        .order_by(ListeningProgress.queue_position)
+    ).all()
+    return [
+        {**_article_out(a, user, p), "chapters": a.chapters, "queued_at": p.queued_at, "position_at": p.position_at}
+        for a, p in rows
+    ]
+
+
+class QueueBody(BaseModel):
+    before: uuid.UUID | None = None  # None: at the end
+
+
+@app.put("/api/queue/{article_id}", status_code=204)
+def place_in_queue(article_id: uuid.UUID, body: QueueBody, user: Me, db: DB) -> None:
+    """Add an article to the queue or move it. It may still be in the making."""
+    a = _get_article(db, article_id, user)
+    _place_in_queue(db, user, a.id, body.before)
+    db.commit()
+
+
+@app.delete("/api/queue/{article_id}", status_code=204)
+def remove_from_queue(article_id: uuid.UUID, user: Me, db: DB) -> None:
+    p = db.get(ListeningProgress, (user.id, article_id))
+    if p is not None:
+        _leave_queue(p)
+        db.commit()
 
 
 @app.get("/api/health")

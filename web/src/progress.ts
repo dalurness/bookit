@@ -3,7 +3,7 @@
 // confirmed is sent again once it can be reached. Confirmed places stay until
 // the article is loaded again, because a download's own record is older.
 
-import { api, ApiError, type Article } from "./api";
+import { api, ApiError, type Article, type QueueItem } from "./api";
 
 type Place = { position_seconds: number; finished: boolean; at: string; synced?: boolean };
 const KEY = "bookit.progress";
@@ -66,6 +66,18 @@ export function withUnsentPlace<T extends Article>(a: T): T {
 export function withLocalPlace<T extends Article>(a: T): T {
   const place = read()[a.id];
   return place ? { ...a, position_seconds: place.position_seconds, finished: a.finished || place.finished } : a;
+}
+
+/** An article in the queue, with whichever place is newer: the server's or this device's. */
+export function withNewestPlace(a: QueueItem): QueueItem {
+  const place = read()[a.id];
+  return place && (!a.position_at || Date.parse(place.at) > Date.parse(a.position_at)) ? { ...a, position_seconds: place.position_seconds } : a;
+}
+
+/** Whether an article was played to the end on this device after `since`. */
+export function finishedSince(id: string, since: string): boolean {
+  const place = read()[id];
+  return !!place?.finished && Date.parse(place.at) >= Date.parse(since);
 }
 
 export const clearPlaces = () => localStorage.removeItem(KEY);
