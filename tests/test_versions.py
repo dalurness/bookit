@@ -273,3 +273,61 @@ def test_a_worker_told_to_exit_puts_its_job_back(world):
     work = settings.get_settings().work_root / art["id"]
     assert not (work / "audio").exists()  # only the finished file is kept
     assert ann.get(f"/api/articles/{art['id']}/audio").status_code == 200
+
+
+def test_a_worker_that_dies_loses_only_the_chapter_it_was_on(world):
+    from datetime import timedelta
+
+    from bookit.service import db, worker
+    from bookit.service.db import Job
+
+    ann = world.person("Ann")
+    art = submit(ann)
+
+    def die():
+        raise SystemExit
+
+    world.ai.after[3] = die
+    with pytest.raises(SystemExit):
+        world.work()
+    with db.session() as s:
+        s.query(Job).one().heartbeat_at = db.now() - timedelta(hours=1)
+        s.commit()
+    assert worker.requeue_stale() == 1
+    world.work()
+    d = detail(ann, art)
+    assert d["status"] == "ready" and world.ai.rewrites == 5  # 1, 2, the lost 3, then 3 and 4
+
+
+def test_a_store_that_is_away_never_loses_or_restarts_work(world, monkeypatch):
+    from test_service import S3
+    if not S3:
+        pytest.skip("needs a bucket")
+    from botocore.exceptions import EndpointConnectionError
+
+    from bookit.service import store
+
+    def away(*a, **kw):
+        raise EndpointConnectionError(endpoint_url="http://garage")
+
+    monkeypatch.setattr(store.time, "sleep", lambda s: None)
+    ann = world.person("Ann")
+    art = submit(ann)
+    # Gone for one save in the middle: the next one catches up.
+    save, calls = store.Work.save, []
+    monkeypatch.setattr(store.Work, "save", lambda w: (calls.append(1), away() if len(calls) == 6 else save(w)))
+    world.ai.after[2] = lambda: ann.post(f"/api/articles/{art['id']}/cancel")
+    world.work()
+    d = detail(ann, art)
+    assert (d["status"], d["chapters_done"], d["remaining"]["chapters_done"]) == ("stopped", 2, 2)
+    # Gone when a run starts: it fails, and what was done before stays.
+    download = store._download
+    ann.post(f"/api/articles/{art['id']}/retry")
+    monkeypatch.setattr(store, "_download", away)
+    world.work()
+    monkeypatch.setattr(store, "_download", download)
+    d = detail(ann, art)
+    assert (d["status"], d["chapters_done"], d["remaining"]["chapters_done"]) == ("failed", 2, 2)
+    ann.post(f"/api/articles/{art['id']}/retry")
+    world.work()
+    assert detail(ann, art)["status"] == "ready" and world.ai.rewrites == 4

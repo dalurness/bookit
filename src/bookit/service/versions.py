@@ -16,8 +16,8 @@ from sqlalchemy.orm import Session
 
 from ..providers import PROVIDERS
 from .db import Article, Job, User
+from . import store
 from .scans import read_facts
-from .settings import get_settings
 
 WORKING = ("queued", "running")
 
@@ -72,7 +72,8 @@ def credits(db: Session, articles: list[Article], user: User) -> dict[uuid.UUID,
 
 def _hash(a: Article) -> str | None:
     if a.content_hash is None:  # made before hashes were kept
-        facts = read_facts(get_settings().work_root / str(a.id))
+        with store.reading(store.article(a.id)) as work:
+            facts = read_facts(work)
         if facts:
             a.content_hash, a.words = facts.content_hash, facts.words
     return a.content_hash

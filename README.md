@@ -169,9 +169,12 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   dalurness/homelab. A worker told to exit puts its job back in the queue, and
   the next one carries on from the last finished chapter.
 - **Files**: with `BOOKIT_S3_BUCKET` set (plus `_ENDPOINT`, `_REGION`,
-  `_ACCESS_KEY` and `_SECRET_KEY`), finished audio and covers go to that
-  S3-compatible bucket, and the data directory only holds work in progress.
-  Without it everything stays in the data directory. Either way the API serves
+  `_ACCESS_KEY` and `_SECRET_KEY`), every file lives in that S3-compatible
+  bucket: finished audio, covers, unfinished work and scans. Workers save each
+  chapter there as it is done, so another one can carry on anywhere, and the
+  data directory is only scratch space (set `BOOKIT_SECRET_KEY` too, or the
+  generated key is lost with it). Without a bucket everything stays in the data
+  directory, which the API and workers must share. Either way the API serves
   the files itself, to signed-in users only.
 - **Limits**: `BOOKIT_DAILY_LIMIT` articles per user per day (20) and
   `BOOKIT_MAX_WORDS` words per article (30,000), on top of the
@@ -213,5 +216,5 @@ uv run pytest
 
 The service tests need an empty Postgres database they may wipe:
 `BOOKIT_TEST_DATABASE_URL=postgresql+psycopg://bookit:bookit@localhost:5432/bookit_test uv run pytest`.
-The bucket test also needs `BOOKIT_TEST_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY`
-and `_SECRET_KEY` for a bucket it may write to.
+With `BOOKIT_TEST_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY` and `_SECRET_KEY` set
+as well, they keep every file in that bucket instead of on disk. Run them both ways.
