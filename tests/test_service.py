@@ -15,6 +15,8 @@ import numpy as np
 import pytest
 
 DB_URL = os.environ.get("BOOKIT_TEST_DATABASE_URL")
+# With these set, every service test keeps its files in that bucket instead of on disk.
+S3 = {k: v for k in ("ENDPOINT", "BUCKET", "ACCESS_KEY", "SECRET_KEY") if (v := os.environ.get(f"BOOKIT_TEST_S3_{k}"))}
 pytestmark = pytest.mark.skipif(not DB_URL, reason="set BOOKIT_TEST_DATABASE_URL to run the service tests")
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "sample.html").read_text()
@@ -29,6 +31,7 @@ def service(tmp_path_factory):
         "BOOKIT_DATA_DIR": str(data),
         "BOOKIT_DEV_LOGIN_LINKS": "1",
         "BOOKIT_PUBLIC_URL": "http://testserver",
+        **{f"BOOKIT_S3_{k}": v for k, v in S3.items()},
     })
     from bookit.service import crypto, db, settings
     from bookit.service.cli import migrate
@@ -55,7 +58,10 @@ def clean(service, monkeypatch):
 
     with db.engine().begin() as conn:
         conn.exec_driver_sql("TRUNCATE users, provider_keys, login_tokens, sessions, articles, jobs, listening_progress CASCADE")
-    return service
+    yield service
+    if S3:  # nothing may depend on this machine's disk
+        left = [p for d in ("articles", "scans") for p in (service / d).rglob("*") if p.is_file()]
+        assert left == []
 
 
 def sign_in(email: str):
@@ -520,28 +526,10 @@ def test_sign_in_emails_are_limited(clean, monkeypatch):
     assert [ask("c@example.com"), ask("d@example.com")] == [200, 429]
 
 
-@pytest.fixture
-def bucket(clean, monkeypatch):
-    """The service with finished files kept in a real S3-compatible bucket."""
-    import dataclasses
-
-    from bookit.service import api, scans, settings, store, worker
-
-    if not os.environ.get("BOOKIT_TEST_S3_ENDPOINT"):
-        pytest.skip("set BOOKIT_TEST_S3_* to run the bucket test")
-    with_bucket = dataclasses.replace(settings.get_settings(), **{
-        f"s3_{k}": os.environ[f"BOOKIT_TEST_S3_{k.upper()}"] for k in ("endpoint", "bucket", "access_key", "secret_key")
-    })
-    for module in (api, scans, store, worker):
-        monkeypatch.setattr(module, "get_settings", lambda: with_bucket)
-    store._client.cache_clear()
-    yield with_bucket
-    store._client.cache_clear()
-
-
-def test_finished_files_live_in_the_bucket(bucket, monkeypatch):
+@pytest.mark.skipif(not S3, reason="set BOOKIT_TEST_S3_* to run against a bucket")
+def test_finished_files_live_in_the_bucket(clean, monkeypatch):
     from bookit import pipeline
-    from bookit.service import store, worker
+    from bookit.service import settings, store, worker
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 5000
     monkeypatch.setattr(pipeline, "fetch", lambda url: (url, FIXTURE))
@@ -559,8 +547,11 @@ def test_finished_files_live_in_the_bucket(bucket, monkeypatch):
     detail = a.get(f"/api/articles/{art['id']}").json()
     assert detail["status"] == "ready", detail["job"]
 
-    work = bucket.work_root / art["id"]
-    assert not list(work.glob("*.m4a")) and not (work / "audio").exists()
+    kept = {o["Key"].split(art["id"])[1] for o in store._list(f"articles/{art['id']}/")}
+    assert {"/cover.png", "/work/manifest.json", "/work/adapted/000.json"} <= kept
+    assert not any("/work/audio" in k for k in kept) and sum(k.endswith(".m4a") for k in kept) == 1
+    work = settings.get_settings().work_root / art["id"]
+    assert not work.exists()
 
     url = f"/api/articles/{art['id']}/audio"
     whole = a.get(url)
@@ -575,16 +566,16 @@ def test_finished_files_live_in_the_bucket(bucket, monkeypatch):
     assert a.get(f"/api/articles/{art['id']}/cover").content == png
 
     # Files from before the bucket was set up still play from disk.
-    store.delete(art["id"])
+    store.delete(store.article(art["id"]))
     assert a.get(url).status_code == 404
+    work.mkdir()
     (work / a_file(art["id"])).write_bytes(whole.content)
     assert a.get(url).content == whole.content
 
     # Deleting the article empties its part of the bucket.
     store.keep(art["id"], work / a_file(art["id"]))
     assert a.delete(f"/api/articles/{art['id']}").status_code == 204
-    left = store._client().list_objects_v2(Bucket=bucket.s3_bucket, Prefix=f"articles/{art['id']}/")
-    assert left["KeyCount"] == 0
+    assert store._list(f"articles/{art['id']}/") == [] and not work.exists()
 
 
 def a_file(article_id: str) -> str:

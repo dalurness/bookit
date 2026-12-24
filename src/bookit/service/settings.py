@@ -15,8 +15,8 @@ def _env(name: str, default: str = "") -> str:
 @dataclass(frozen=True)
 class Settings:
     database_url: str
-    data_dir: Path  # work directories live here, and finished audio if there is no bucket
-    s3_bucket: str  # an S3-compatible bucket for finished audio and covers; empty keeps them in data_dir
+    data_dir: Path  # every file without a bucket; scratch space with one
+    s3_bucket: str  # an S3-compatible bucket for every file; empty keeps them in data_dir
     s3_endpoint: str
     s3_region: str
     s3_access_key: str

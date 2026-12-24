@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import shutil
 import statistics
-import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +24,7 @@ from ..fetch import FetchError
 from ..llm import load_config
 from ..models import Chapter, Extracted, Metadata, Triage
 from ..pipeline import Options, run
+from . import store
 from .db import Article, Job, User
 from .settings import get_settings
 
@@ -72,33 +72,21 @@ def record_facts(a: Article, f: Facts) -> None:
 # --- scans --------------------------------------------------------------------
 
 
-def _root() -> Path:
-    return get_settings().data_dir / "scans"
-
-
-def scan_dir(user: User, scan_id: uuid.UUID) -> Path:
-    return _root() / str(user.id) / str(scan_id)
-
-
-def _prune() -> None:
-    for d in _root().glob("*/*"):
-        try:
-            if time.time() - d.stat().st_mtime > KEEP_SECONDS:
-                shutil.rmtree(d, ignore_errors=True)
-        except FileNotFoundError:  # another request got there first
-            pass
+def scan_place(user: User, scan_id: uuid.UUID) -> str:
+    return f"scans/{user.id}/{scan_id}"
 
 
 def scan(user: User, url: str) -> uuid.UUID:
-    _prune()
-    mine = _root() / str(user.id)
-    if mine.exists() and sum(1 for _ in mine.iterdir()) >= MAX_KEPT:
+    if store.scans_of(user.id, KEEP_SECONDS) >= MAX_KEPT:
         raise ScanError("You've scanned a lot of pages today. Try again tomorrow.")
     scan_id = uuid.uuid4()
-    work = scan_dir(user, scan_id)
+    place = store.Work(scan_place(user, scan_id))
+    place.open()
+    work = place.path
     try:
-        run(Options(source=url, work_root=_root(), work_dir=work, offline=True, stop_after="chapters", log=lambda m: None))
+        run(Options(source=url, work_root=work.parent, work_dir=work, offline=True, stop_after="chapters", log=lambda m: None))
         (work / "url.txt").write_text(url)
+        place.save()
     except httpx.HTTPStatusError as e:
         raise ScanError(f"That site answered {e.response.status_code}, so the page can't be read from here.") from e
     except httpx.HTTPError as e:
@@ -108,6 +96,7 @@ def scan(user: User, url: str) -> uuid.UUID:
     finally:
         if not (work / "chapters.json").exists():
             shutil.rmtree(work, ignore_errors=True)
+        place.close()
     return scan_id
 
 
@@ -116,10 +105,20 @@ def scan_urls(work: Path, facts: Facts) -> list[str]:
     return list(dict.fromkeys([(work / "url.txt").read_text(), facts.url]))
 
 
-def copy_scan(scan: Path, work: Path) -> None:
-    work.mkdir(parents=True, exist_ok=True)
-    for name in FILES:
-        shutil.copy2(scan / name, work / name)
+def start_from_scan(scan: Path, article_id: uuid.UUID) -> bool:
+    """Give an article the scanned text. False if it already has its own."""
+    place = store.Work(store.article(article_id))
+    place.open()
+    try:
+        if (place.path / "chapters.json").exists():
+            return False
+        place.path.mkdir(parents=True, exist_ok=True)
+        for name in FILES:
+            shutil.copy2(scan / name, place.path / name)
+        place.save()
+        return True
+    finally:
+        place.close()
 
 
 # --- estimates ------------------------------------------------------------------

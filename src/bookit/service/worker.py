@@ -90,10 +90,10 @@ class ShuttingDown(Exception):
 class JobReporter:
     """Writes stage changes and log lines to the job row as the pipeline runs."""
 
-    def __init__(self, job_id: uuid.UUID, work: Path, stopping: threading.Event | None = None):
+    def __init__(self, job_id: uuid.UUID, place: store.Work, stopping: threading.Event | None = None):
         self.stopping = stopping
         self.job_id = job_id
-        self.work = work
+        self.place = place
         self._stage = ""
         self._checked = 0.0
 
@@ -115,12 +115,14 @@ class JobReporter:
         self._append(msg)
 
     def stage(self, name: str) -> None:
+        self.place.try_save()
         self._stage = name
         if name == "triage":
             self._record_facts()
         self._append(f"stage: {name}", stage=name)
 
     def progress(self, done: int, total: int, usd: float) -> None:
+        self.place.try_save()  # the chapter or image just finished
         with session() as db:
             job = db.get(Job, self.job_id)
             if job is None:
@@ -145,7 +147,7 @@ class JobReporter:
 
     def _record_facts(self) -> None:
         """The page has been read: keep its details, so unfinished work can be told apart."""
-        facts = read_facts(self.work)
+        facts = read_facts(self.place.path)
         with session() as db:
             a = db.get(Article, db.get(Job, self.job_id).article_id)
             record_facts(a, facts)
@@ -218,10 +220,18 @@ def process(job_id: uuid.UUID, voice: Voice | None = None, stopping: threading.E
                 return
             api_key = crypto.decrypt(saved.key_enc, str(job.user_id), provider)
 
-    work = s.work_root / str(article_id)
-    reporter = JobReporter(job_id, work, stopping)
+    place = store.Work(store.article(article_id))
+    work = place.path
+    reporter = JobReporter(job_id, place, stopping)
+
+    def finish(status: str, error: str | None) -> None:
+        # Saved first: once the status says so, someone may continue it elsewhere.
+        place.try_save(attempts=5)
+        _finish(job_id, status, error, work if place.ready else None)
+
     try:
         with Heartbeat(reporter):
+            place.open()
             out = run(Options(
                 source=url,
                 work_root=s.work_root,
@@ -243,24 +253,26 @@ def process(job_id: uuid.UUID, voice: Voice | None = None, stopping: threading.E
         cover = next((p for p in (work / "cover.jpg", work / "cover.png") if p.exists()), None)
         in_bucket = store.keep(article_id, *filter(None, (audio, cover)))
         _register(article_id, work, audio, cover)
-        _finish(job_id, "done", None, work)
         # Uncompressed speech, about ten times the size of the finished audio.
         shutil.rmtree(work / "audio", ignore_errors=True)
         if in_bucket:
             audio.unlink()
+        finish("done", None)
     except ShuttingDown:
+        place.try_save(attempts=5)
         _put_back(job_id, work)
     except Cancelled:
-        _finish(job_id, "stopped", None, work)
+        finish("stopped", None)
     except BudgetExceeded:
-        _finish(job_id, "stopped", f"Stopped at the ${max_usd:.2f} spending limit. The work so far is kept.", work)
+        finish("stopped", f"Stopped at the ${max_usd:.2f} spending limit. The work so far is kept.")
     except (NotAnArticle, JobFailed) as e:
-        _finish(job_id, "failed", str(e), work)
+        finish("failed", str(e))
     except Exception as e:  # noqa: BLE001 - every failure is reported on the job
         log.error("job %s failed:\n%s", job_id, traceback.format_exc())
-        _finish(job_id, "failed", _describe(e), work)
+        finish("failed", _describe(e))
     finally:
         api_key = None
+        place.close()
 
 
 def _describe(e: Exception) -> str:

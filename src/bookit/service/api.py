@@ -8,9 +8,9 @@ AI provider they chose, stored encrypted (see crypto.py).
 from __future__ import annotations
 
 import logging
-import shutil
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
@@ -339,7 +339,11 @@ FEW_WORDS = 150
 
 
 def _scan_out(db: Session, user: User, scan_id: uuid.UUID, max_chapters: int | None = None) -> dict[str, Any]:
-    work = scans.scan_dir(user, scan_id)
+    with store.reading(scans.scan_place(user, scan_id)) as work:
+        return _describe_scan(db, user, scan_id, work, max_chapters)
+
+
+def _describe_scan(db: Session, user: User, scan_id: uuid.UUID, work: Path, max_chapters: int | None) -> dict[str, Any]:
     facts = scans.read_facts(work)
     if facts is None:
         raise HTTPException(404, "That scan has expired. Scan the link again.")
@@ -417,7 +421,8 @@ def _queue_job(db: Session, article: Article, user: User, offline: bool, provide
     if not offline:
         provider = options["provider"] = _choose_provider(db, user, provider)
         options["max_usd"] = max_usd or load_config(s.config_path)["budget"]["max_usd_per_article"]
-        left = scans.estimate_work(db, s.work_root / str(article.id), [provider], article.max_chapters)
+        with store.reading(store.article(article.id)) as work:
+            left = scans.estimate_work(db, work, [provider], article.max_chapters)
         if left:
             options["estimate_usd"] = left["costs"][0]["raw_usd"]
             options["expected_usd"] = left["costs"][0]["usd"]
@@ -448,13 +453,19 @@ def _find_submitted(db: Session, body: SubmitBody, urls: list[str], user: User) 
 
 @app.post("/api/articles")
 def submit(body: SubmitBody, user: Me, db: DB) -> dict[str, Any]:
+    if body.scan_id is None:
+        return _submit(body, user, db, None)
+    with store.reading(scans.scan_place(user, body.scan_id)) as scanned:
+        return _submit(body, user, db, scanned)
+
+
+def _submit(body: SubmitBody, user: User, db: Session, scanned: Path | None) -> dict[str, Any]:
     try:
         url = normalize_url(body.url)
     except FetchError as e:
         raise HTTPException(422, str(e))
-    urls, facts, scanned = [url], None, None
-    if body.scan_id is not None:
-        scanned = scans.scan_dir(user, body.scan_id)
+    urls, facts = [url], None
+    if scanned:
         facts = scans.read_facts(scanned)
         if facts is None:
             raise HTTPException(404, "That scan has expired. Scan the link again.")
@@ -474,9 +485,7 @@ def submit(body: SubmitBody, user: Me, db: DB) -> dict[str, Any]:
         db.add(article)
         db.flush()
     if not existing:
-        work = get_settings().work_root / str(article.id)
-        if scanned and facts and not (work / "chapters.json").exists():
-            scans.copy_scan(scanned, work)
+        if scanned and facts and scans.start_from_scan(scanned, article.id):
             scans.record_facts(article, facts)
         _queue_job(db, article, user, body.offline, body.provider, body.max_usd)
     mine = _my_row(db, user, article.id)
@@ -515,8 +524,8 @@ def get_article(article_id: uuid.UUID, user: Me, db: DB) -> dict[str, Any]:
     out["all_versions"] = versions_out(db, versions, user)
     out["remaining"] = None
     if a.status in ("failed", "stopped"):
-        out["remaining"] = scans.estimate_work(
-            db, get_settings().work_root / str(a.id), list(saved_keys(db, user)), a.max_chapters)
+        with store.reading(store.article(a.id)) as work:
+            out["remaining"] = scans.estimate_work(db, work, list(saved_keys(db, user)), a.max_chapters)
     db.commit()  # hashes filled in for older versions
     return out
 
@@ -583,8 +592,7 @@ def delete_article(article_id: uuid.UUID, user: Me, db: DB) -> None:
     if others:
         raise HTTPException(409, "Someone else has this in their library, so it can't be deleted. "
                                  "You can still remove it from yours.")
-    store.delete(a.id)
-    shutil.rmtree(get_settings().work_root / str(a.id), ignore_errors=True)
+    store.delete(store.article(a.id))
     db.delete(a)
     db.commit()
 
