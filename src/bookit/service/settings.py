@@ -21,15 +21,8 @@ class Settings:
     s3_region: str
     s3_access_key: str
     s3_secret_key: str
-    public_url: str  # used to build sign-in links
     secret_key: str  # base64, 32 bytes; empty means read or create data_dir/secret.key
-    smtp_host: str
-    smtp_port: int
-    smtp_user: str
-    smtp_password: str
-    smtp_from: str
-    login_emails_per_hour: int  # across everyone
-    dev_login_links: bool  # no SMTP: show the sign-in link in the page instead of mailing it
+    allow_signup: bool  # anyone who can open the site can create an account
     cookie_secure: bool
     web_dir: Path | None  # built PWA to serve at /, if present
     tts_url: str
@@ -56,15 +49,8 @@ def get_settings() -> Settings:
         s3_region=_env("S3_REGION", "garage"),
         s3_access_key=_env("S3_ACCESS_KEY"),
         s3_secret_key=_env("S3_SECRET_KEY"),
-        public_url=_env("PUBLIC_URL", "http://localhost:8080").rstrip("/"),
         secret_key=_env("SECRET_KEY"),
-        smtp_host=_env("SMTP_HOST"),
-        smtp_port=int(_env("SMTP_PORT", "587")),
-        smtp_user=_env("SMTP_USER"),
-        smtp_password=_env("SMTP_PASSWORD"),
-        smtp_from=_env("SMTP_FROM", "Bookit <bookit@localhost>"),
-        login_emails_per_hour=int(_env("LOGIN_EMAILS_PER_HOUR", "30")),
-        dev_login_links=_env("DEV_LOGIN_LINKS", "0") == "1",
+        allow_signup=_env("ALLOW_SIGNUP", "0") == "1",
         cookie_secure=_env("COOKIE_SECURE", "0") == "1",
         web_dir=Path(web) if web else None,
         tts_url=_env("TTS_URL", "http://localhost:8880"),

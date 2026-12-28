@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import Text, and_, cast, func, or_, select
@@ -42,32 +42,38 @@ Me = Annotated[User, Depends(auth.current_user)]
 # --- sign-in ----------------------------------------------------------------
 
 
-class LinkRequest(BaseModel):
-    email: str
+class Credentials(BaseModel):
+    username: str = Field(max_length=320)
+    password: str = Field(max_length=1000)
 
 
-@app.post("/api/auth/request")
-def request_link(body: LinkRequest, db: DB) -> dict[str, Any]:
-    email = auth.normalize_email(body.email)
-    link = auth.create_login_link(db, email)
-    sent = auth.send_login_link(email, link)
-    out: dict[str, Any] = {"sent": sent}
-    if not sent and get_settings().dev_login_links:
-        out["dev_link"] = link  # local instance without email: the page shows the link
-    return out
+def _address(request: Request) -> str:
+    return request.client.host if request.client else ""
 
 
-@app.get("/api/auth/verify")
-def verify(token: str, db: DB) -> Response:
-    session_token = auth.redeem_login_token(db, token)
-    if session_token is None:
-        return RedirectResponse("/login?error=expired", status_code=303)
-    resp = RedirectResponse("/", status_code=303)
+def _set_cookie(resp: Response, session_token: str) -> None:
     resp.set_cookie(
         auth.COOKIE, session_token, max_age=int(auth.SESSION_TTL.total_seconds()),
         httponly=True, samesite="lax", secure=get_settings().cookie_secure, path="/",
     )
-    return resp
+
+
+@app.get("/api/auth/options")
+def auth_options() -> dict[str, bool]:
+    """What the sign-in page should offer."""
+    return {"signup": get_settings().allow_signup}
+
+
+@app.post("/api/auth/login", status_code=204)
+def login(body: Credentials, request: Request, response: Response, db: DB) -> None:
+    _set_cookie(response, auth.sign_in(db, body.username, body.password, _address(request)))
+
+
+@app.post("/api/auth/signup", status_code=204)
+def signup(body: Credentials, response: Response, db: DB) -> None:
+    if not get_settings().allow_signup:
+        raise HTTPException(403, "New accounts are closed on this server.")
+    _set_cookie(response, auth.start_session(db, auth.create_user(db, body.username, body.password)))
 
 
 @app.post("/api/auth/logout")
@@ -87,12 +93,19 @@ def _submitted_today(db: Session, user: User) -> int:
 
 
 @app.get("/api/me")
-def me(user: Me, db: DB) -> dict[str, Any]:
+def me(user: Me, db: DB, response: Response, bookit_session: str = Cookie()) -> dict[str, Any]:
+    # The app asks this each time it opens, so a session in use never runs out.
+    if auth.renew_session(db, bookit_session):
+        _set_cookie(response, bookit_session)
     s = get_settings()
     keys = saved_keys(db, user)
     models = load_config(s.config_path)["providers"]
     return {
-        "email": user.email,
+        "username": user.username,
+        # Copies of the app from before passwords compare this to tell whether
+        # someone else signed in, and delete the device's downloads if it changes.
+        "email": user.username,
+        "has_password": user.password_hash is not None,
         "name": user.name,
         "providers": [
             {
@@ -122,6 +135,20 @@ def save_name(body: NameBody, user: Me, db: DB) -> None:
     """The name others see on audiobooks this user helped make. Empty: none."""
     user.name = " ".join(body.name.split()) or None
     db.commit()
+
+
+class PasswordBody(BaseModel):
+    current: str = Field(default="", max_length=1000)
+    new: str = Field(max_length=1000)
+
+
+@app.put("/api/me/password", status_code=204)
+def save_password(body: PasswordBody, user: Me, request: Request, db: DB, bookit_session: str = Cookie()) -> None:
+    """Change the password, or set the first one. Signs out every other browser."""
+    auth.check_new_password(body.new)
+    if user.password_hash and not auth.verify_password(db, user, user.username, body.current, _address(request)):
+        raise HTTPException(403, "That isn't your current password.")
+    auth.set_password(db, user, body.new, keep_session=bookit_session)
 
 
 class KeyBody(BaseModel):

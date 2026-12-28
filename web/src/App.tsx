@@ -42,7 +42,7 @@ export function App() {
 
   return (
     <PlayerProvider>
-      <Shell offline={me.isError}>
+      <Shell offline={me.isError} needsPassword={me.data?.has_password === false}>
         <Routes>
           <Route path="/" element={<LibraryPage />} />
           <Route path="/discover" element={<DiscoverPage />} />
@@ -61,7 +61,7 @@ export function App() {
   );
 }
 
-function Shell({ offline, children }: { offline: boolean; children: React.ReactNode }) {
+function Shell({ offline, needsPassword, children }: { offline: boolean; needsPassword: boolean; children: React.ReactNode }) {
   const { article } = usePlayer();
   const { pathname } = useLocation();
   const tab = ({ isActive }: { isActive: boolean }) =>
@@ -83,6 +83,11 @@ function Shell({ offline, children }: { offline: boolean; children: React.ReactN
         {offline && (
           <p className="bg-white/5 px-4 py-1.5 text-center text-xs text-stone-300">
             Can't reach Bookit. <Link to="/downloads" className="underline">Downloads</Link> still play, and your place is saved.
+          </p>
+        )}
+        {needsPassword && pathname !== "/settings" && (
+          <p className="bg-amber-500/15 px-4 py-2 text-center text-sm text-amber-200">
+            Your account has no password yet. <Link to="/settings" className="font-semibold underline">Choose one</Link> so you can sign in again.
           </p>
         )}
       </header>

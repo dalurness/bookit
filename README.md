@@ -19,8 +19,7 @@ docker compose up --build
 
 Then open <http://localhost:8080>:
 
-1. Enter any email. There is no mail server locally, so the page shows a
-   **Sign in** button instead of sending a link.
+1. Choose **Create an account** and pick a username and password.
 2. Open **Settings** and paste an API key from Anthropic, OpenAI, Google Gemini,
    xAI (Grok) or OpenRouter. It is checked with that provider, then stored encrypted; only
    its last four characters are shown. Save several to choose per article.
@@ -51,12 +50,10 @@ What runs: Postgres, the Kokoro-FastAPI voice server, the API (which also
 serves the app) and one worker. Audio, work files and the encryption key live
 in the `data` volume; `docker compose down -v` wipes everything.
 
-The app listens on this machine only (127.0.0.1:8080). Local sign-in shows the
-link on the page instead of emailing it, so anyone who can reach the port can
-sign in as anyone. To use it from a phone on a network you trust, open the port
-and point sign-in links at the PC:
-`BOOKIT_PORT=8080 BOOKIT_PUBLIC_URL=http://192.168.1.20:8080 docker compose up`. Installing it as an app needs HTTPS,
-which comes with the cluster deploy.
+The app listens on this machine only (127.0.0.1:8080), without HTTPS, and anyone
+who can reach the port can create an account. To use it from a phone on a network
+you trust, open the port with `BOOKIT_PORT=8080 docker compose up`. Installing it
+as an app needs HTTPS, which comes with the cluster deploy.
 
 ## Quick start
 
@@ -127,9 +124,15 @@ named `ollama/<name>` runs on a local Ollama server instead.
 TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
 `bookit-service api` and `bookit-service worker`.
 
-- **Accounts**: sign-in by emailed link, open sign-up. The library is visible
-  to signed-in users only. Sessions are HttpOnly cookies; only hashes of
-  tokens are stored.
+- **Accounts**: username and password. The library is visible to signed-in
+  users only. The sign-in page offers new accounts only with
+  `BOOKIT_ALLOW_SIGNUP=1` (compose sets it). Without it, add one with
+  `bookit-service set-password <username> --create`; the same command without
+  `--create` resets a forgotten password, since there is no email to do it by.
+  Passwords are stored as scrypt hashes, and wrong ones are limited per address
+  and per username. A browser stays signed in for a year from the last time the
+  app was opened, by an HttpOnly cookie; only a hash of its token is stored.
+  Changing a password signs out every other browser.
 - **Per-user API keys**: each user saves their own key for one or more AI
   providers in Settings. Keys are encrypted with AES-256-GCM, bound to the
   user's id and the provider, under a server key from
@@ -153,7 +156,7 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   told apart by the models that made them, the date, and whether the article's
   text differs, with credit to everyone who paid for chapters. Lists show one
   version per page: the one you have listened to, else the newest. People appear
-  under the name they set in Settings, never their email.
+  under the name they set in Settings, never their username.
 - **Quick tests** (only the first chapters) are private to whoever ran them and
   never count as versions of the full article.
 - **Library and history**: each user's library holds what they added, saved or
@@ -185,8 +188,6 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
 - **Limits**: `BOOKIT_DAILY_LIMIT` articles per user per day (20) and
   `BOOKIT_MAX_WORDS` words per article (30,000), on top of the
   spending limit of each run (the model config's budget when none is given).
-  Sign-in emails: 3 per address in 15 minutes, `BOOKIT_LOGIN_EMAILS_PER_HOUR`
-  (30) in total.
 - **Player**: one `.m4a` per article served with Range requests, chapters and
   sub-headings as jump points, 15/30 second skips, speed, sleep timer,
   lock-screen controls (Media Session), and listening position synced to the
@@ -199,8 +200,7 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
 Settings are `BOOKIT_*` environment variables; see
 [`settings.py`](src/bookit/service/settings.py). The ones that matter outside
 compose: `BOOKIT_DATABASE_URL`, `BOOKIT_SECRET_KEY` (make one with
-`bookit-service gen-key`), `BOOKIT_PUBLIC_URL`, `BOOKIT_SMTP_*`,
-`BOOKIT_COOKIE_SECURE=1` behind HTTPS, and `BOOKIT_TTS_URL` (or `local` to run
+`bookit-service gen-key`), `BOOKIT_COOKIE_SECURE=1` behind HTTPS, and `BOOKIT_TTS_URL` (or `local` to run
 Kokoro inside the worker, with the `local-tts` extra).
 
 ### Developing without Docker
@@ -208,7 +208,7 @@ Kokoro inside the worker, with the `local-tts` extra).
 ```sh
 uv sync --all-extras
 export BOOKIT_DATABASE_URL=postgresql+psycopg://bookit:bookit@localhost:5432/bookit
-export BOOKIT_DEV_LOGIN_LINKS=1 BOOKIT_PUBLIC_URL=http://localhost:5173 BOOKIT_TTS_URL=local
+export BOOKIT_ALLOW_SIGNUP=1 BOOKIT_TTS_URL=local
 uv run bookit-service api        # migrates, then serves on :8000
 uv run bookit-service worker
 cd web && npm install && npm run dev   # http://localhost:5173, proxies /api to :8000
