@@ -66,7 +66,7 @@ class ProviderKey(Base):
 
 
 class LoginAttempt(Base):
-    """A wrong password, kept for a few minutes to limit guessing."""
+    """A wrong password or a new account, kept for a few minutes to limit both."""
 
     __tablename__ = "login_attempts"
 

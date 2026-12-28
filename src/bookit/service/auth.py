@@ -37,6 +37,8 @@ PASSWORD_MIN, PASSWORD_MAX = 10, 200
 ATTEMPT_WINDOW = timedelta(minutes=15)
 ATTEMPTS_PER_ADDRESS = 10
 ATTEMPTS_PER_USERNAME = 50
+SIGNUPS_PER_ADDRESS = 5  # also in ATTEMPT_WINDOW, taken usernames included
+SIGNUP = "(sign-up)"  # in place of the username on those rows; not a valid one
 
 # 32 MB of memory and about a quarter of a second for each hash.
 SCRYPT = {"n": 2**15, "r": 8, "p": 3}
@@ -102,7 +104,7 @@ def verify_password(db: Session, user: User | None, username: str, password: str
     db.commit()
     recent = select(func.count()).select_from(LoginAttempt).where(LoginAttempt.created_at > now() - ATTEMPT_WINDOW)
     if (
-        db.scalar(recent.where(LoginAttempt.address == attempt.address)) > ATTEMPTS_PER_ADDRESS
+        db.scalar(recent.where(LoginAttempt.address == attempt.address, LoginAttempt.username != SIGNUP)) > ATTEMPTS_PER_ADDRESS
         or db.scalar(recent.where(LoginAttempt.username == attempt.username)) > ATTEMPTS_PER_USERNAME
     ):
         db.delete(attempt)
@@ -131,6 +133,19 @@ def sign_in(db: Session, username: str, password: str, address: str) -> str:
     if not verify_password(db, user, username, password, address):
         raise HTTPException(401, "Wrong username or password.")
     return start_session(db, user)
+
+
+def sign_up(db: Session, username: str, password: str, address: str) -> str:
+    """Create an account. Returns a session token for it."""
+    new_username(username)
+    check_new_password(password)
+    db.execute(delete(LoginAttempt).where(LoginAttempt.created_at < now() - ATTEMPT_WINDOW))
+    db.add(LoginAttempt(username=SIGNUP, address=address[:64]))
+    db.commit()
+    if db.scalar(select(func.count()).select_from(LoginAttempt).where(
+        LoginAttempt.username == SIGNUP, LoginAttempt.address == address[:64])) > SIGNUPS_PER_ADDRESS:
+        raise HTTPException(429, "Too many new accounts from here. Try again in 15 minutes.")
+    return start_session(db, create_user(db, username, password))
 
 
 def create_user(db: Session, username: str, password: str) -> User:

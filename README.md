@@ -130,7 +130,7 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   `bookit-service set-password <username> --create`; the same command without
   `--create` resets a forgotten password, since there is no email to do it by.
   Passwords are stored as scrypt hashes, and wrong ones are limited per address
-  and per username. A browser stays signed in for a year from the last time the
+  and per username, as are new accounts per address. A browser stays signed in for a year from the last time the
   app was opened, by an HttpOnly cookie; only a hash of its token is stored.
   Changing a password signs out every other browser.
 - **Per-user API keys**: each user saves their own key for one or more AI

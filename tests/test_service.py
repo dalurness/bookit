@@ -48,12 +48,13 @@ def service(tmp_path_factory):
 @pytest.fixture
 def clean(service, monkeypatch):
     from bookit import pipeline
-    from bookit.service import db
+    from bookit.service import auth, db
 
     def no_network(url, accept):
         raise RuntimeError("no network in tests")
 
     monkeypatch.setattr(pipeline, "get_public", no_network)  # the cover image
+    monkeypatch.setattr(auth, "SIGNUPS_PER_ADDRESS", 100)
 
     with db.engine().begin() as conn:
         conn.exec_driver_sql("TRUNCATE users, provider_keys, login_attempts, sessions, articles, jobs, listening_progress CASCADE")
@@ -151,6 +152,15 @@ def test_sign_up_can_be_closed(clean, monkeypatch):
     client = browser()
     assert client.get("/api/auth/options").json() == {"signup": False}
     assert client.post("/api/auth/signup", json={"username": "someone", "password": PASSWORD}).status_code == 403
+
+
+def test_new_accounts_are_limited(clean, monkeypatch):
+    from bookit.service import auth
+
+    monkeypatch.setattr(auth, "SIGNUPS_PER_ADDRESS", 2)
+    make = lambda name: browser().post("/api/auth/signup", json={"username": name, "password": PASSWORD}).status_code
+    assert [make(n) for n in ("one", "two", "three")] == [204, 204, 429]
+    assert log_in(browser(), "one") == 204
 
 
 def test_an_account_from_before_passwords(clean):

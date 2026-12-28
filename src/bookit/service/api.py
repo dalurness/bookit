@@ -70,10 +70,10 @@ def login(body: Credentials, request: Request, response: Response, db: DB) -> No
 
 
 @app.post("/api/auth/signup", status_code=204)
-def signup(body: Credentials, response: Response, db: DB) -> None:
+def signup(body: Credentials, request: Request, response: Response, db: DB) -> None:
     if not get_settings().allow_signup:
         raise HTTPException(403, "New accounts are closed on this server.")
-    _set_cookie(response, auth.start_session(db, auth.create_user(db, body.username, body.password)))
+    _set_cookie(response, auth.sign_up(db, body.username, body.password, _address(request)))
 
 
 @app.post("/api/auth/logout")
