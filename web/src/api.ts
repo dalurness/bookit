@@ -111,7 +111,8 @@ export type Provider = {
   key_hint: string | null;
 };
 export type Me = {
-  email: string;
+  username: string;
+  has_password: boolean; // false: an account from before passwords, still to choose one
   name: string | null;
   providers: Provider[];
   default_provider: string | null;
@@ -150,7 +151,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export const api = {
-  requestLink: (email: string) => request<{ sent: boolean; dev_link?: string }>("POST", "/api/auth/request", { email }),
+  authOptions: () => request<{ signup: boolean }>("GET", "/api/auth/options"),
+  signIn: (username: string, password: string) => request<void>("POST", "/api/auth/login", { username, password }),
+  signUp: (username: string, password: string) => request<void>("POST", "/api/auth/signup", { username, password }),
+  savePassword: (current: string, password: string) => request<void>("PUT", "/api/me/password", { current, new: password }),
   logout: () => request<void>("POST", "/api/auth/logout"),
   me: () => request<Me>("GET", "/api/me"),
   saveKey: (provider: string, key: string) =>

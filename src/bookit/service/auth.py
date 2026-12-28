@@ -1,101 +1,191 @@
-"""Sign-in by email link, and browser sessions.
+"""Sign-in with a username and password, and browser sessions.
 
-Anyone can sign up: asking for a link with a new address creates the account
-when the link is used. Links last 15 minutes and work once. Sessions last 60
-days in an HttpOnly cookie. Only SHA-256 hashes of tokens are stored.
+Passwords are stored as scrypt hashes. A session lasts a year from the last
+time the app was opened, in an HttpOnly cookie; only the SHA-256 hash of its
+token is stored. An account made before passwords existed has none until its
+owner sets one, from a browser still signed in or with
+`bookit-service set-password`.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
-import logging
+import hmac
 import re
 import secrets
-import smtplib
+import threading
 from datetime import timedelta
-from email.message import EmailMessage
+from functools import lru_cache
 
 from fastapi import Cookie, Depends, HTTPException
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .db import AuthSession, LoginToken, User, get_db, now
-from .settings import get_settings
-
-log = logging.getLogger("bookit.auth")
+from .db import AuthSession, LoginAttempt, User, get_db, now
 
 COOKIE = "bookit_session"
-LINK_TTL = timedelta(minutes=15)
-SESSION_TTL = timedelta(days=60)
-LINKS_PER_EMAIL = 3  # in LINK_TTL
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+SESSION_TTL = timedelta(days=365)
+RENEW_AFTER = timedelta(days=1)  # don't write to the database on every visit
+
+USERNAME_RE = re.compile(r"[a-z0-9._@+-]{3,64}")
+PASSWORD_MIN, PASSWORD_MAX = 10, 200
+
+# Wrong passwords allowed in ATTEMPT_WINDOW. The second is high because anyone
+# can use it up for someone else's username; it only delays new sign-ins.
+ATTEMPT_WINDOW = timedelta(minutes=15)
+ATTEMPTS_PER_ADDRESS = 10
+ATTEMPTS_PER_USERNAME = 50
+SIGNUPS_PER_ADDRESS = 5  # also in ATTEMPT_WINDOW, taken usernames included
+SIGNUP = "(sign-up)"  # in place of the username on those rows; not a valid one
+
+# 32 MB of memory and about a quarter of a second for each hash.
+SCRYPT = {"n": 2**15, "r": 8, "p": 3}
+_hashing = threading.BoundedSemaphore(4)  # so a burst of sign-ins can't exhaust memory
 
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def normalize_email(email: str) -> str:
-    email = email.strip().lower()
-    if len(email) > 320 or not EMAIL_RE.match(email):
-        raise HTTPException(422, "That doesn't look like an email address.")
-    return email
+# --- passwords --------------------------------------------------------------
 
 
-def _limit_links(db: Session, email: str) -> None:
-    """Asking for a link needs no account, so keep it from being used to flood an inbox or run up the mail bill."""
-    recent = select(func.count()).select_from(LoginToken)
-    if db.scalar(recent.where(LoginToken.email == email, LoginToken.created_at > now() - LINK_TTL)) >= LINKS_PER_EMAIL:
-        raise HTTPException(429, "We've already sent you a few links. Check your email, or try again in 15 minutes.")
-    if db.scalar(recent.where(LoginToken.created_at > now() - timedelta(hours=1))) >= get_settings().login_emails_per_hour:
-        log.error("sign-in email limit reached; not sending more this hour")
-        raise HTTPException(429, "Too many people are signing in right now. Try again later.")
+def _scrypt(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:
+    with _hashing:
+        return hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p, maxmem=256 * n * r, dklen=32)
 
 
-def create_login_link(db: Session, email: str) -> str:
-    _limit_links(db, email)
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = _scrypt(password, salt, **SCRYPT)
+    return "$".join(["scrypt", *(str(v) for v in SCRYPT.values()), *(base64.b64encode(b).decode() for b in (salt, digest))])
+
+
+def _matches(password: str, stored: str) -> bool:
+    _, n, r, p, salt, digest = stored.split("$")
+    return hmac.compare_digest(_scrypt(password, base64.b64decode(salt), int(n), int(r), int(p)), base64.b64decode(digest))
+
+
+@lru_cache
+def _nobodys_hash() -> str:
+    return hash_password(secrets.token_urlsafe(16))
+
+
+def normalize_username(username: str) -> str:
+    return username.strip().lower()
+
+
+def new_username(username: str) -> str:
+    username = normalize_username(username)
+    if not USERNAME_RE.fullmatch(username):
+        raise HTTPException(422, "Usernames are 3 to 64 letters, digits or . _ - + @")
+    return username
+
+
+def check_new_password(password: str) -> None:
+    if len(password) < PASSWORD_MIN:
+        raise HTTPException(422, f"Use at least {PASSWORD_MIN} characters for the password.")
+    if len(password) > PASSWORD_MAX:
+        raise HTTPException(422, f"Use at most {PASSWORD_MAX} characters for the password.")
+
+
+def verify_password(db: Session, user: User | None, username: str, password: str, address: str) -> bool:
+    """Check a password, or refuse with 429 after too many wrong ones.
+
+    The attempt is saved before the check, so many at once can't slip past the
+    limit, and removed if the password is right. A username that doesn't exist
+    takes as long as one that does.
+    """
+    attempt = LoginAttempt(username=username[:320], address=address[:64])
+    db.add(attempt)
+    db.execute(delete(LoginAttempt).where(LoginAttempt.created_at < now() - ATTEMPT_WINDOW))
+    db.commit()
+    recent = select(func.count()).select_from(LoginAttempt).where(LoginAttempt.created_at > now() - ATTEMPT_WINDOW)
+    if (
+        db.scalar(recent.where(LoginAttempt.address == attempt.address, LoginAttempt.username != SIGNUP)) > ATTEMPTS_PER_ADDRESS
+        or db.scalar(recent.where(LoginAttempt.username == attempt.username)) > ATTEMPTS_PER_USERNAME
+    ):
+        db.delete(attempt)
+        db.commit()
+        raise HTTPException(429, "Too many wrong passwords. Try again in 15 minutes.")
+    stored = user.password_hash if user else None
+    db.commit()  # don't hold a connection's transaction open while hashing
+    ok = _matches(password[:PASSWORD_MAX + 1], stored or _nobodys_hash()) and stored is not None
+    if ok:
+        db.delete(attempt)
+        db.commit()
+    return ok
+
+
+# --- accounts and sessions ----------------------------------------------------
+
+
+def find_user(db: Session, username: str) -> User | None:
+    return db.scalar(select(User).where(User.username == normalize_username(username)))
+
+
+def sign_in(db: Session, username: str, password: str, address: str) -> str:
+    """Returns a new session token."""
+    username = normalize_username(username)
+    user = find_user(db, username)
+    if not verify_password(db, user, username, password, address):
+        raise HTTPException(401, "Wrong username or password.")
+    return start_session(db, user)
+
+
+def sign_up(db: Session, username: str, password: str, address: str) -> str:
+    """Create an account. Returns a session token for it."""
+    new_username(username)
+    check_new_password(password)
+    db.execute(delete(LoginAttempt).where(LoginAttempt.created_at < now() - ATTEMPT_WINDOW))
+    db.add(LoginAttempt(username=SIGNUP, address=address[:64]))
+    db.commit()
+    if db.scalar(select(func.count()).select_from(LoginAttempt).where(
+        LoginAttempt.username == SIGNUP, LoginAttempt.address == address[:64])) > SIGNUPS_PER_ADDRESS:
+        raise HTTPException(429, "Too many new accounts from here. Try again in 15 minutes.")
+    return start_session(db, create_user(db, username, password))
+
+
+def create_user(db: Session, username: str, password: str) -> User:
+    username = new_username(username)
+    check_new_password(password)
+    user = User(username=username, password_hash=hash_password(password))
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "That username is taken.") from None
+    return user
+
+
+def set_password(db: Session, user: User, password: str, keep_session: str | None = None) -> None:
+    """Change a password and sign out every other browser."""
+    check_new_password(password)
+    user.password_hash = hash_password(password)
+    db.execute(delete(AuthSession).where(
+        AuthSession.user_id == user.id, AuthSession.token_hash != (_hash(keep_session) if keep_session else "")))
+    db.commit()
+
+
+def start_session(db: Session, user: User) -> str:
     token = secrets.token_urlsafe(32)
-    db.add(LoginToken(token_hash=_hash(token), email=email, expires_at=now() + LINK_TTL))
-    db.execute(delete(LoginToken).where(LoginToken.expires_at < now() - timedelta(days=1)))
+    db.execute(delete(AuthSession).where(AuthSession.expires_at < now()))
+    db.add(AuthSession(token_hash=_hash(token), user_id=user.id, expires_at=now() + SESSION_TTL))
     db.commit()
-    return f"{get_settings().public_url}/api/auth/verify?token={token}"
+    return token
 
 
-def send_login_link(email: str, link: str) -> bool:
-    """Mail the link. Returns False when no SMTP server is configured."""
-    s = get_settings()
-    if not s.smtp_host:
-        log.warning("no SMTP configured; sign-in link for %s: %s", email, link)
+def renew_session(db: Session, token: str) -> bool:
+    """Give a session its full length again. False if it was renewed within the last day."""
+    sess = db.get(AuthSession, _hash(token))
+    if sess is None or sess.expires_at > now() + SESSION_TTL - RENEW_AFTER:
         return False
-    msg = EmailMessage()
-    msg["Subject"] = "Your Bookit sign-in link"
-    msg["From"] = s.smtp_from
-    msg["To"] = email
-    msg.set_content(f"Open this link to sign in to Bookit. It works once, for 15 minutes.\n\n{link}\n\n"
-                    "If you didn't ask for it, ignore this email.")
-    with smtplib.SMTP(s.smtp_host, s.smtp_port, timeout=20) as smtp:
-        smtp.starttls()
-        if s.smtp_user:
-            smtp.login(s.smtp_user, s.smtp_password)
-        smtp.send_message(msg)
-    return True
-
-
-def redeem_login_token(db: Session, token: str) -> str | None:
-    """Use a sign-in link. Returns a new session token, or None if the link is bad."""
-    row = db.get(LoginToken, _hash(token), with_for_update=True)
-    if row is None or row.used_at is not None or row.expires_at < now():
-        return None
-    row.used_at = now()
-    user = db.scalar(select(User).where(User.email == row.email))
-    if user is None:
-        user = User(email=row.email)
-        db.add(user)
-        db.flush()
-    session_token = secrets.token_urlsafe(32)
-    db.add(AuthSession(token_hash=_hash(session_token), user_id=user.id, expires_at=now() + SESSION_TTL))
+    sess.expires_at = now() + SESSION_TTL
     db.commit()
-    return session_token
+    return True
 
 
 def end_session(db: Session, token: str | None) -> None:

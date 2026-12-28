@@ -18,6 +18,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Identity,
     Integer,
     LargeBinary,
     String,
@@ -45,8 +46,9 @@ class User(Base):
     __tablename__ = "users"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, default=uuid.uuid4)
-    email: Mapped[str] = mapped_column(String(320), unique=True)
-    name: Mapped[str | None] = mapped_column(String(40))  # shown to others as credit; emails never are
+    username: Mapped[str] = mapped_column(String(320), unique=True)  # lower case; an email address on older accounts
+    password_hash: Mapped[str | None] = mapped_column(String(200))  # None: not set yet, so nobody can sign in with one
+    name: Mapped[str | None] = mapped_column(String(40))  # shown to others as credit; usernames never are
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
@@ -63,16 +65,15 @@ class ProviderKey(Base):
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
-class LoginToken(Base):
-    """A one-time sign-in link. Only a hash of the token is stored."""
+class LoginAttempt(Base):
+    """A wrong password or a new account, kept for a few minutes to limit both."""
 
-    __tablename__ = "login_tokens"
+    __tablename__ = "login_attempts"
 
-    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
-    email: Mapped[str] = mapped_column(String(320))
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    username: Mapped[str] = mapped_column(String(320))
+    address: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    expires_at: Mapped[datetime]
-    used_at: Mapped[datetime | None]
 
 
 class AuthSession(Base):

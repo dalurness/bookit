@@ -21,10 +21,7 @@ x-bookit: &bookit
     - data:/data
   environment:
     BOOKIT_DATABASE_URL: postgresql+psycopg://bookit:bookit@db:5432/bookit
-    BOOKIT_PUBLIC_URL: ${BOOKIT_PUBLIC_URL:-http://localhost:8080}
-    # No email server locally: the sign-in page shows the link instead.
-    BOOKIT_DEV_LOGIN_LINKS: "1"
-    BOOKIT_SMTP_HOST: ${BOOKIT_SMTP_HOST:-}
+    BOOKIT_ALLOW_SIGNUP: ${BOOKIT_ALLOW_SIGNUP:-1}  # offer new accounts on the sign-in page
     # Encrypts the API keys users save. Leave empty and one is generated
     # into the data volume on first start; set it to keep keys readable
     # after the volume is wiped (make one with: docker compose run --rm api bookit-service gen-key).
@@ -58,9 +55,9 @@ services:
     <<: *bookit
     command: ["bookit-service", "api"]
     ports:
-      # This machine only by default: local sign-in shows the link on the page,
-      # so anyone who can reach the port can sign in as anyone. To reach it from
-      # another device on a network you trust, set BOOKIT_PORT=8080.
+      # This machine only by default: there is no HTTPS here, and anyone who can
+      # reach the port can create an account. To reach it from another device on
+      # a network you trust, set BOOKIT_PORT=8080.
       - "${BOOKIT_PORT:-127.0.0.1:8080}:8000"
 
   worker:

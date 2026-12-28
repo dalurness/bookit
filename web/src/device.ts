@@ -26,7 +26,9 @@ export async function forgetDevice(): Promise<void> {
 /** The server confirmed who is signed in: clear anything left by someone else, then sync. */
 export async function confirmMe(me: Me): Promise<void> {
   const before = rememberedMe();
-  if (before && before.email !== me.email) await forgetDevice();
+  // Before passwords, what is now the username was saved as the email.
+  const was = before && (before.username ?? (before as { email?: string }).email);
+  if (before && was !== me.username) await forgetDevice();
   localStorage.setItem(KEY, JSON.stringify(me));
   await syncPlaces();
 }

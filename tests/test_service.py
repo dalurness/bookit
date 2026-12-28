@@ -29,8 +29,7 @@ def service(tmp_path_factory):
     os.environ.update({
         "BOOKIT_DATABASE_URL": DB_URL,
         "BOOKIT_DATA_DIR": str(data),
-        "BOOKIT_DEV_LOGIN_LINKS": "1",
-        "BOOKIT_PUBLIC_URL": "http://testserver",
+        "BOOKIT_ALLOW_SIGNUP": "1",
         **{f"BOOKIT_S3_{k}": v for k, v in S3.items()},
     })
     from bookit.service import crypto, db, settings
@@ -49,32 +48,44 @@ def service(tmp_path_factory):
 @pytest.fixture
 def clean(service, monkeypatch):
     from bookit import pipeline
-    from bookit.service import db
+    from bookit.service import auth, db
 
     def no_network(url, accept):
         raise RuntimeError("no network in tests")
 
     monkeypatch.setattr(pipeline, "get_public", no_network)  # the cover image
+    monkeypatch.setattr(auth, "SIGNUPS_PER_ADDRESS", 100)
 
     with db.engine().begin() as conn:
-        conn.exec_driver_sql("TRUNCATE users, provider_keys, login_tokens, sessions, articles, jobs, listening_progress CASCADE")
+        conn.exec_driver_sql("TRUNCATE users, provider_keys, login_attempts, sessions, articles, jobs, listening_progress CASCADE")
     yield service
     if S3:  # nothing may depend on this machine's disk
         left = [p for d in ("articles", "scans") for p in (service / d).rglob("*") if p.is_file()]
         assert left == []
 
 
-def sign_in(email: str):
+PASSWORD = "correct horse battery"
+
+
+def browser():
     from fastapi.testclient import TestClient
 
     from bookit.service.api import app
 
-    client = TestClient(app)
-    r = client.post("/api/auth/request", json={"email": email})
-    assert r.status_code == 200 and r.json()["sent"] is False
-    link = r.json()["dev_link"]
-    r = client.get(link.removeprefix("http://testserver"), follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"] == "/"
+    return TestClient(app)
+
+
+def log_in(client, username: str, password: str = PASSWORD) -> int:
+    return client.post("/api/auth/login", json={"username": username, "password": password}).status_code
+
+
+def sign_in(username: str):
+    client = browser()
+    r = client.post("/api/auth/signup", json={"username": username, "password": PASSWORD})
+    if r.status_code == 409:
+        assert log_in(client, username) == 204
+    else:
+        assert r.status_code == 204
     return client
 
 
@@ -109,20 +120,131 @@ def test_everything_needs_sign_in(clean):
         assert client.get(path).status_code == 401
 
 
-def test_sign_in_link_works_once(clean):
-    from fastapi.testclient import TestClient
+def test_sign_up_then_sign_in(clean):
+    from bookit.service import db
 
-    from bookit.service.api import app
-
-    client = TestClient(app)
-    link = client.post("/api/auth/request", json={"email": "Dallin@Example.com "}).json()["dev_link"]
-    path = link.removeprefix("http://testserver")
-    assert client.get(path, follow_redirects=False).headers["location"] == "/"
-    assert client.get("/api/me").json()["email"] == "dallin@example.com"
-    again = TestClient(app).get(path, follow_redirects=False)
-    assert again.headers["location"].startswith("/login?error")
+    client = sign_in(" Dallin@Example.com ")
+    me = client.get("/api/me").json()
+    assert (me["username"], me["has_password"]) == ("dallin@example.com", True)
+    assert "httponly" in browser().post("/api/auth/login", json={"username": "DALLIN@example.com", "password": PASSWORD}).headers["set-cookie"].lower()
     client.post("/api/auth/logout")
     assert client.get("/api/me").status_code == 401
+
+    wrong = [browser().post("/api/auth/login", json={"username": u, "password": "not the password"}) for u in ("dallin@example.com", "nobody")]
+    assert [r.status_code for r in wrong] == [401, 401]
+    assert wrong[0].json() == wrong[1].json()  # doesn't tell which usernames exist
+    with db.session() as s:
+        assert PASSWORD not in s.query(db.User).one().password_hash
+
+    again = browser().post("/api/auth/signup", json={"username": "dallin@example.com", "password": "another password"})
+    assert again.status_code == 409
+    for username, password in (("ab", PASSWORD), ("has space", PASSWORD), ("fine", "short")):
+        assert browser().post("/api/auth/signup", json={"username": username, "password": password}).status_code == 422
+
+
+def test_sign_up_can_be_closed(clean, monkeypatch):
+    import dataclasses
+
+    from bookit.service import api
+
+    closed = dataclasses.replace(api.get_settings(), allow_signup=False)
+    monkeypatch.setattr(api, "get_settings", lambda: closed)
+    client = browser()
+    assert client.get("/api/auth/options").json() == {"signup": False}
+    assert client.post("/api/auth/signup", json={"username": "someone", "password": PASSWORD}).status_code == 403
+
+
+def test_new_accounts_are_limited(clean, monkeypatch):
+    from bookit.service import auth
+
+    monkeypatch.setattr(auth, "SIGNUPS_PER_ADDRESS", 2)
+    make = lambda name: browser().post("/api/auth/signup", json={"username": name, "password": PASSWORD}).status_code
+    assert [make(n) for n in ("one", "two", "three")] == [204, 204, 429]
+    assert log_in(browser(), "one") == 204
+
+
+def test_an_account_from_before_passwords(clean):
+    """It can't be signed in to, or claimed, until a browser still signed in sets a password."""
+    from bookit.service import auth, db
+
+    with db.session() as s:
+        user = db.User(username="old@example.com")
+        s.add(user)
+        s.commit()
+        token, other = auth.start_session(s, user), auth.start_session(s, user)
+    assert log_in(browser(), "old@example.com", "") == 401
+    assert browser().post("/api/auth/signup", json={"username": "old@example.com", "password": PASSWORD}).status_code == 409
+    assert browser().put("/api/me/password", json={"new": PASSWORD}).status_code == 401
+
+    client, elsewhere = browser(), browser()
+    client.cookies.set("bookit_session", token)
+    elsewhere.cookies.set("bookit_session", other)
+    assert client.get("/api/me").json()["has_password"] is False
+    assert client.put("/api/me/password", json={"new": "short"}).status_code == 422
+    assert client.put("/api/me/password", json={"new": PASSWORD}).status_code == 204
+    assert client.get("/api/me").json()["has_password"] is True
+    assert elsewhere.get("/api/me").status_code == 401  # signed out
+    assert log_in(browser(), "old@example.com") == 204
+
+    assert client.put("/api/me/password", json={"new": "a new password"}).status_code == 403
+    assert client.put("/api/me/password", json={"current": PASSWORD, "new": "a new password"}).status_code == 204
+    assert log_in(browser(), "old@example.com") == 401
+
+
+def test_wrong_passwords_are_limited(clean, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from bookit.service import auth
+    from bookit.service.api import app
+
+    sign_in("reader")
+    assert [log_in(browser(), "reader", "wrong") for _ in range(11)] == [401] * 10 + [429]
+    assert log_in(browser(), "reader") == 429
+    elsewhere = lambda n: TestClient(app, client=(f"192.0.2.{n}", 1))
+    assert log_in(elsewhere(1), "reader") == 204
+
+    monkeypatch.setattr(auth, "ATTEMPTS_PER_USERNAME", 12)
+    assert [log_in(elsewhere(n), "reader", "wrong") for n in range(2, 5)] == [401, 401, 429]
+
+
+def test_sessions_last_a_year_and_renew(clean):
+    from datetime import timedelta
+
+    from bookit.service import db
+
+    client = sign_in("reader")
+    assert "set-cookie" not in client.get("/api/me").headers  # just started
+    with db.session() as s:
+        s.query(db.AuthSession).one().expires_at = db.now() + timedelta(days=30)
+        s.commit()
+    assert "Max-Age=31536000" in client.get("/api/me").headers["set-cookie"]
+    with db.session() as s:
+        row = s.query(db.AuthSession).one()
+        assert row.expires_at > db.now() + timedelta(days=364)
+        row.expires_at = db.now() - timedelta(seconds=1)
+        s.commit()
+    assert client.get("/api/me").status_code == 401
+
+
+def test_set_password_command(clean, monkeypatch):
+    import io
+
+    from bookit.service.cli import main
+
+    def run(*args, password=PASSWORD):
+        monkeypatch.setattr("sys.stdin", io.StringIO(password + "\n"))
+        main(["set-password", *args])
+
+    with pytest.raises(SystemExit, match="no account"):
+        run("reader")
+    with pytest.raises(SystemExit, match="at least 10"):
+        run("reader", "--create", password="short")
+    run("reader", "--create")
+    client = browser()
+    assert log_in(client, "Reader") == 204
+    run("reader", password="a new password")
+    assert client.get("/api/me").status_code == 401
+    assert log_in(browser(), "reader", "a new password") == 204
 
 
 def accept_all_keys(monkeypatch):
@@ -414,7 +536,7 @@ def test_listening_queue(clean):
 
     a, b = sign_in("a@example.com"), sign_in("b@example.com")
     with db.session() as s:
-        owner = s.query(User).filter_by(email="b@example.com").one().id
+        owner = s.query(User).filter_by(username="b@example.com").one().id
         arts = [Article(url=f"https://example.com/{n}", status="ready", title=n, submitted_by=owner,
                         duration_seconds=100, chapters=[{"title": n, "start": 0, "end": 100, "sections": []}])
                 for n in ("one", "two", "three")]
@@ -539,7 +661,7 @@ def test_migration_keeps_saved_anthropic_keys(service):
 
     import bookit.service as pkg
     from bookit.service import crypto, db
-    from bookit.service.db import Article, Job, ListeningProgress, ProviderKey
+    from bookit.service.db import Article, Job, ListeningProgress, ProviderKey, User
 
     cfg = Config()
     cfg.set_main_option("script_location", str(P(pkg.__file__).parent / "migrations"))
@@ -569,29 +691,13 @@ def test_migration_keeps_saved_anthropic_keys(service):
             assert s.query(Article).one().max_chapters == 2  # was a quick test
             p = s.query(ListeningProgress).one()
             assert p.listened and p.saved_at and p.position_at and p.position_seconds == 50
+            owner = s.query(User).one()  # the email is now the username, with no password yet
+            assert (owner.username, owner.password_hash) == ("a@b.c", None)
         command.downgrade(cfg, "0001")
         with db.engine().begin() as conn:
             assert conn.execute(text("SELECT anthropic_key_hint FROM users")).scalar() == "cret"
     finally:
         command.upgrade(cfg, "head")
-
-
-def test_sign_in_emails_are_limited(clean, monkeypatch):
-    from fastapi.testclient import TestClient
-
-    from bookit.service import auth
-    from bookit.service.api import app
-
-    client = TestClient(app)
-    ask = lambda email: client.post("/api/auth/request", json={"email": email}).status_code
-    assert [ask("a@example.com") for _ in range(4)] == [200, 200, 200, 429]
-    assert ask("b@example.com") == 200
-
-    import dataclasses
-
-    few = dataclasses.replace(auth.get_settings(), login_emails_per_hour=5)
-    monkeypatch.setattr(auth, "get_settings", lambda: few)
-    assert [ask("c@example.com"), ask("d@example.com")] == [200, 429]
 
 
 @pytest.mark.skipif(not S3, reason="set BOOKIT_TEST_S3_* to run against a bucket")

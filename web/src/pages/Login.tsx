@@ -1,12 +1,24 @@
 import { useState } from "react";
-import { useMutation } from "@tanstack/react-query";
-import { useSearchParams } from "react-router";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router";
 import { api } from "../api";
 
 export function LoginPage() {
-  const [params] = useSearchParams();
-  const [email, setEmail] = useState("");
-  const send = useMutation({ mutationFn: (e: string) => api.requestLink(e) });
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const [creating, setCreating] = useState(false);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [shown, setShown] = useState(false);
+  const options = useQuery({ queryKey: ["auth-options"], queryFn: api.authOptions });
+  const enter = useMutation({
+    mutationFn: () => (creating ? api.signUp : api.signIn)(username, password),
+    onSuccess: async () => {
+      await qc.resetQueries({ queryKey: ["me"] }); // it still holds the "not signed in" answer
+      navigate("/", { replace: true });
+    },
+  });
+  const input = "w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2.5 outline-none focus:border-amber-500";
 
   return (
     <div className="flex min-h-dvh items-center justify-center px-6">
@@ -18,48 +30,69 @@ export function LoginPage() {
             <p className="text-sm text-stone-400">Articles, narrated.</p>
           </div>
         </div>
-        {params.get("error") && !send.data && (
-          <p className="mb-4 rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-300">That sign-in link has expired or was already used. Ask for a new one.</p>
-        )}
-        {send.data ? (
-          send.data.dev_link ? (
-            <div className="space-y-4">
-              <p className="text-sm text-stone-300">This instance has no email server, so here is your sign-in link:</p>
-              <a href={send.data.dev_link} className="block rounded-lg bg-amber-500 px-4 py-3 text-center font-semibold text-stone-950 hover:bg-amber-400">
-                Sign in as {email.trim().toLowerCase()}
-              </a>
-            </div>
-          ) : (
-            <p className="text-stone-300">
-              Check <span className="font-medium text-white">{email}</span> for a sign-in link. It works once, for 15 minutes.
-            </p>
-          )
-        ) : (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              send.mutate(email);
-            }}
-            className="space-y-3"
-          >
-            <label className="block text-sm text-stone-400" htmlFor="email">Email</label>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            enter.mutate();
+          }}
+          className="space-y-4"
+        >
+          <div className="space-y-1.5">
+            <label className="block text-sm text-stone-400" htmlFor="username">Username</label>
             <input
-              id="email"
-              type="email"
+              id="username"
+              name="username"
               required
               autoFocus
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2.5 outline-none focus:border-amber-500"
-              placeholder="you@example.com"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              className={input}
             />
-            {send.error && <p className="text-sm text-red-400">{send.error.message}</p>}
-            <button disabled={send.isPending} className="w-full rounded-lg bg-amber-500 px-4 py-2.5 font-semibold text-stone-950 hover:bg-amber-400 disabled:opacity-60">
-              {send.isPending ? "Sending…" : "Email me a sign-in link"}
+          </div>
+          <div className="space-y-1.5">
+            <label className="block text-sm text-stone-400" htmlFor="password">Password{creating && ", at least 10 characters"}</label>
+            <div className="relative">
+              <input
+                id="password"
+                name="password"
+                type={shown ? "text" : "password"}
+                required
+                minLength={creating ? 10 : undefined}
+                maxLength={200}
+                autoComplete={creating ? "new-password" : "current-password"}
+                autoCapitalize="none"
+                spellCheck={false}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className={`${input} pr-16`}
+              />
+              <button type="button" onClick={() => setShown(!shown)} aria-label={shown ? "Hide password" : "Show password"} className="absolute inset-y-0 right-0 px-3 text-sm text-stone-400 hover:text-white">
+                {shown ? "Hide" : "Show"}
+              </button>
+            </div>
+          </div>
+          {enter.error && <p role="alert" className="text-sm text-red-400">{enter.error.message}</p>}
+          <button disabled={enter.isPending} className="w-full rounded-lg bg-amber-500 px-4 py-2.5 font-semibold text-stone-950 hover:bg-amber-400 disabled:opacity-60">
+            {creating ? "Create account" : "Sign in"}
+          </button>
+        </form>
+        {options.data?.signup && (
+          <p className="mt-6 text-center text-sm text-stone-400">
+            {creating ? "Already have an account?" : "New here?"}{" "}
+            <button
+              onClick={() => {
+                setCreating(!creating);
+                enter.reset();
+              }}
+              className="text-amber-400 hover:underline"
+            >
+              {creating ? "Sign in" : "Create an account"}
             </button>
-            <p className="text-xs text-stone-500">New here? The same link creates your account.</p>
-          </form>
+          </p>
         )}
       </div>
     </div>
