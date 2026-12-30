@@ -13,9 +13,10 @@ export function DownloadsPage() {
 }
 
 export function DownloadList() {
-  const { ready, saved, active } = useDownloads();
+  const { ready, saved, kept, active } = useDownloads();
   const total = saved.reduce((sum, d) => sum + d.bytes, 0);
-  const storage = useQuery({ queryKey: ["storage", total], queryFn: storageEstimate, placeholderData: (old) => old });
+  const keptBytes = kept.reduce((sum, d) => sum + d.bytes, 0);
+  const storage = useQuery({ queryKey: ["storage", total + keptBytes], queryFn: storageEstimate, placeholderData: (old) => old });
 
   if (!downloadsSupported) return <Empty>Downloads need a secure address: https://, or localhost on this computer.</Empty>;
   if (!ready) return <p className="text-stone-500">Loading…</p>;
@@ -57,6 +58,11 @@ export function DownloadList() {
         </ul>
       ) : (
         inProgress.length === 0 && <Empty>Open an article and choose Download to listen to it without a connection.</Empty>
+      )}
+      {kept.length > 0 && (
+        <p className="text-xs text-stone-500">
+          What you listened to in the last day also takes {formatBytes(keptBytes)}, so it plays smoothly on a poor connection. It is deleted by itself.
+        </p>
       )}
       <p className="text-xs text-stone-500">
         The limit is the browser's own estimate, based on the size of the disk, so the free space may be less.
