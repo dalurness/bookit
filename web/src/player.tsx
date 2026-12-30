@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { audioUrl, clock, coverUrl, type Article, type Chapter, type Playable } from "./api";
 import { Cover } from "./Cover";
-import { useDownloads, useKeepWhileListening } from "./downloads";
+import { onDevice, useKeepWhileListening } from "./downloads";
 import { savePlace } from "./progress";
 import { playable, readQueue, useQueue, useQueueActions } from "./queue";
 
@@ -73,8 +73,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [expanded, setExpanded] = useState(false);
   const lastSaved = useRef(0);
   const loaded = useRef<Playable | null>(null); // what the audio element holds, ahead of rendering
-  const { saved, kept } = useDownloads();
-  useKeepWhileListening(article, playing);
   const { place } = useQueueActions();
   useQueue(); // keeps it up to date while something plays, whatever page is open
 
@@ -84,9 +82,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     (after: string | undefined) => {
       const { items, offline } = readQueue(qc);
       const connected = navigator.onLine && !offline;
-      return items.find((a) => a.id !== after && playable(a) && (connected || [...saved, ...kept].some((d) => d.article.id === a.id)));
+      return items.find((a) => a.id !== after && playable(a) && (connected || onDevice(a.id)));
     },
-    [qc, saved, kept],
+    [qc],
   );
 
   const save = useCallback(
@@ -205,6 +203,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const setSleep = useCallback((minutes: number) => {
     setSleepAt(minutes ? Date.now() + minutes * 60_000 : null);
   }, []);
+
+  useKeepWhileListening(article, playing);
 
   // Sleep timer: fade out over the last 10 seconds, then pause.
   useEffect(() => {

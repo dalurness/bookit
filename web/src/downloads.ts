@@ -66,6 +66,9 @@ export async function refreshDownloads(): Promise<void> {
   set({ saved: found.filter((d) => !d.auto), kept: found.filter((d) => d.auto), ready: true });
 }
 
+/** Whether an article can be played without a connection. */
+export const onDevice = (id: string) => all().some((d) => d.article.id === id);
+
 export async function savedArticle(id: string): Promise<ArticleDetail | undefined> {
   if (!downloadsSupported) return undefined;
   const hit = await (await caches.open(CACHE)).match(recordUrl(id));
