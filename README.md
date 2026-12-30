@@ -192,6 +192,8 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   sub-headings as jump points, 15/30 second skips, speed, sleep timer,
   lock-screen controls (Media Session), and listening position synced to the
   server.
+- **Picking up again**: the app opens with what was played last in the player bar,
+  paused at its place, including when that was on another device.
 - **Offline**: audiobooks can be downloaded to the device (Cache storage) and
   played without a connection; the place reached is synced later. The Downloads
   page shows sizes and the browser's own estimate of the space allowed.
