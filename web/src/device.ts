@@ -3,6 +3,7 @@
 
 import type { Me } from "./api";
 import { removeAllDownloads } from "./downloads";
+import { forgetLast } from "./last";
 import { clearPlaces, syncPlaces } from "./progress";
 import { forgetQueue } from "./queue";
 
@@ -20,6 +21,7 @@ export async function forgetDevice(): Promise<void> {
   localStorage.removeItem(KEY);
   clearPlaces();
   forgetQueue();
+  forgetLast();
   await removeAllDownloads();
 }
 
