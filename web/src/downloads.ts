@@ -4,18 +4,23 @@
 // their API addresses, which the service worker answers from here (see
 // vite.config.ts), and a small JSON record, written last, that marks the
 // download as complete. The browser keeps all of it or none of it.
+//
+// What someone is listening to is saved the same way without being asked for,
+// so a poor connection doesn't interrupt it. Those copies are marked `auto` and
+// deleted a day after they were last played.
 
-import { useSyncExternalStore } from "react";
-import { audioUrl, coverUrl, type ArticleDetail } from "./api";
+import { useEffect, useSyncExternalStore } from "react";
+import { audioUrl, coverUrl, type ArticleDetail, type Playable } from "./api";
 
 const CACHE = "bookit-downloads";
 const recordUrl = (id: string) => `/downloads/${id}.json`;
 
-export type Download = { article: ArticleDetail; bytes: number; savedAt: string };
+export type Download = { article: ArticleDetail; bytes: number; savedAt: string; auto?: { usedAt: string } };
 export type Active = { received: number; total: number | null };
 type State = {
   ready: boolean; // the saved list has been read
-  saved: Download[]; // newest first
+  saved: Download[]; // the ones asked for, newest first
+  kept: Download[]; // the ones saved while listening
   active: Record<string, Active>;
   errors: Record<string, string>;
 };
@@ -23,9 +28,10 @@ type State = {
 // Browsers only offer Cache on https:// and localhost.
 export const downloadsSupported = "caches" in globalThis;
 
-let state: State = { ready: !downloadsSupported, saved: [], active: {}, errors: {} };
+let state: State = { ready: !downloadsSupported, saved: [], kept: [], active: {}, errors: {} };
 const listeners = new Set<() => void>();
-const aborts = new Map<string, AbortController>();
+const running = new Map<string, { abort: AbortController; auto: boolean }>();
+const all = () => [...state.saved, ...state.kept];
 
 function set(patch: Partial<State>) {
   state = { ...state, ...patch };
@@ -56,7 +62,8 @@ async function readSaved(): Promise<Download[]> {
 
 export async function refreshDownloads(): Promise<void> {
   if (!downloadsSupported) return;
-  set({ saved: await readSaved().catch(() => []), ready: true });
+  const found = await readSaved().catch(() => []);
+  set({ saved: found.filter((d) => !d.auto), kept: found.filter((d) => d.auto), ready: true });
 }
 
 export async function savedArticle(id: string): Promise<ArticleDetail | undefined> {
@@ -67,7 +74,7 @@ export async function savedArticle(id: string): Promise<ArticleDetail | undefine
 
 /** Keeps a download's record in step with the server: place, read mark, library. */
 export async function updateSaved(article: ArticleDetail): Promise<void> {
-  const old = state.saved.find((d) => d.article.id === article.id);
+  const old = all().find((d) => d.article.id === article.id);
   if (!old) return;
   await putRecord({ ...old, article });
   await refreshDownloads();
@@ -80,21 +87,38 @@ async function putRecord(d: Download) {
 
 export async function download(article: ArticleDetail): Promise<void> {
   const { id } = article;
-  if (!downloadsSupported || state.active[id]) return;
+  const kept = state.kept.find((d) => d.article.id === id);
+  if (kept) {
+    // It is already here from listening to it, so only stop it from being deleted.
+    navigator.storage?.persist?.().catch(() => {});
+    await putRecord({ article, bytes: kept.bytes, savedAt: new Date().toISOString() });
+    return refreshDownloads();
+  }
+  const job = running.get(id);
+  if (job) job.auto = false; // being saved while listening: carry on, but show it
+  else await save(article, false);
+}
+
+async function save(article: ArticleDetail, auto: boolean): Promise<void> {
+  const { id } = article;
+  if (!downloadsSupported || running.has(id)) return;
   const abort = new AbortController();
-  aborts.set(id, abort);
+  const job = { abort, auto };
+  running.set(id, job);
   let received = 0;
   const total = article.audio_bytes;
-  set({ active: { ...state.active, [id]: { received, total } }, errors: without(state.errors, id) });
+  const show = () => job.auto || set({ active: { ...state.active, [id]: { received, total } } });
+  set({ errors: without(state.errors, id) });
+  show();
   try {
     // Ask the browser not to clear downloads when the disk fills up. It may say no.
-    navigator.storage?.persist?.().catch(() => {});
+    if (!auto) navigator.storage?.persist?.().catch(() => {});
     const { usage, quota } = await storageEstimate();
     if (total && quota !== null && usage !== null && total > quota - usage) throw new DOMException("", "QuotaExceededError");
 
     const cache = await caches.open(CACHE);
     // The query keeps the service worker out of the way of the download itself.
-    const res = await fetch(`${audioUrl(id)}?download`, { signal: abort.signal });
+    const res = await fetch(`${audioUrl(id)}?download`, { signal: abort.signal, priority: auto ? "low" : "auto" });
     if (!res.ok || !res.body) throw new Error(`The server answered ${res.status}.`);
     let shown = 0;
     const counted = res.body.pipeThrough(
@@ -103,14 +127,18 @@ export async function download(article: ArticleDetail): Promise<void> {
           received += chunk.byteLength;
           if (Date.now() - shown > 200) {
             shown = Date.now();
-            set({ active: { ...state.active, [id]: { received, total } } });
+            show();
           }
           out.enqueue(chunk);
         },
       }),
     );
+    // The same tag as the server gives it, as a player may switch to this copy midway.
+    const headers = new Headers({ "Content-Type": "audio/mp4" });
+    const etag = res.headers.get("ETag");
+    if (etag) headers.set("ETag", etag);
     // Streamed to disk, so a long audiobook never has to fit in memory.
-    await cache.put(audioUrl(id), new Response(counted, { headers: { "Content-Type": "audio/mp4" } }));
+    await cache.put(audioUrl(id), new Response(counted, { headers }));
     if (total && received !== total) throw new Error("The download was cut short.");
     let bytes = received;
     if (article.has_cover) {
@@ -122,12 +150,13 @@ export async function download(article: ArticleDetail): Promise<void> {
       }
     }
     abort.signal.throwIfAborted();
-    await putRecord({ article, bytes, savedAt: new Date().toISOString() });
+    const savedAt = new Date().toISOString();
+    await putRecord({ article, bytes, savedAt, ...(job.auto && { auto: { usedAt: savedAt } }) });
   } catch (e) {
     await dropEntries(id).catch(() => {});
-    if (!abort.signal.aborted) set({ errors: { ...state.errors, [id]: describe(e) } });
+    if (!abort.signal.aborted && !job.auto) set({ errors: { ...state.errors, [id]: describe(e) } });
   } finally {
-    aborts.delete(id);
+    running.delete(id);
     set({ active: without(state.active, id) });
     await refreshDownloads();
   }
@@ -146,7 +175,7 @@ async function dropEntries(id: string) {
   await Promise.all([recordUrl(id), audioUrl(id), coverUrl(id)].map((u) => cache.delete(u)));
 }
 
-export const cancelDownload = (id: string) => aborts.get(id)?.abort();
+export const cancelDownload = (id: string) => running.get(id)?.abort.abort();
 
 export async function removeDownload(id: string): Promise<void> {
   await dropEntries(id);
@@ -154,9 +183,71 @@ export async function removeDownload(id: string): Promise<void> {
 }
 
 export async function removeAllDownloads(): Promise<void> {
-  aborts.forEach((a) => a.abort());
+  running.forEach((job) => job.abort.abort());
   if (downloadsSupported) await caches.delete(CACHE);
   await refreshDownloads();
+}
+
+const KEEP_MS = 24 * 3600_000;
+const MAX_TRIES = 3; // each one starts from the beginning, so don't use up someone's data
+const tries = new Map<string, number>();
+
+async function keep(article: Playable): Promise<void> {
+  const { id } = article;
+  if (!state.ready || state.saved.some((d) => d.article.id === id)) return;
+  const kept = state.kept.find((d) => d.article.id === id);
+  if (kept?.auto) {
+    if (Date.now() - Date.parse(kept.auto.usedAt) > 10 * 60_000) {
+      await putRecord({ ...kept, auto: { usedAt: new Date().toISOString() } });
+      await refreshDownloads();
+    }
+    return;
+  }
+  const { connection } = navigator as { connection?: { saveData?: boolean } };
+  if (connection?.saveData || !navigator.onLine || running.has(id)) return;
+  const n = tries.get(id) ?? 0;
+  if (n >= MAX_TRIES) return;
+  tries.set(id, n + 1);
+  await save({ job: null, ...article }, true);
+  if (state.kept.some((d) => d.article.id === id)) tries.delete(id);
+}
+
+/** Deletes copies that haven't been played for a day, other than the current one. */
+async function expireKept(current: string | undefined): Promise<void> {
+  const old = state.kept.filter((d) => d.article.id !== current && Date.now() - Date.parse(d.auto!.usedAt) > KEEP_MS);
+  if (!old.length) return;
+  await Promise.all(old.map((d) => dropEntries(d.article.id)));
+  await refreshDownloads();
+}
+
+/** Saves what is playing to this device, and clears out what no longer is. */
+export function useKeepWhileListening(article: Playable | null, playing: boolean): void {
+  const id = article?.id;
+  const { ready } = useDownloads();
+  useEffect(() => {
+    // Only what is being listened to is worth the connection.
+    running.forEach((job, other) => {
+      if (!job.auto || other === id) return;
+      job.abort.abort();
+      tries.delete(other); // it didn't fail
+    });
+    if (!ready) return;
+    void expireKept(id);
+    const timer = window.setInterval(() => void expireKept(id), 3600_000);
+    return () => window.clearInterval(timer);
+  }, [id, ready]);
+  useEffect(() => {
+    if (!article || !playing) return;
+    // Not straight away: the player gets the connection to itself first, and
+    // trying out a few articles or versions doesn't save them all.
+    const again = () => void keep(article);
+    const first = window.setTimeout(again, 10_000);
+    const timer = window.setInterval(again, 60_000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, [id, playing]);
 }
 
 /** What the browser says about space. The quota is an upper limit, not a promise. */

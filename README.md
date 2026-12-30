@@ -196,6 +196,9 @@ TanStack Query, Tailwind, vite-plugin-pwa). One image runs both halves:
   played without a connection; the place reached is synced later. The Downloads
   page shows sizes and the browser's own estimate of the space allowed.
   Browsers only allow this, and installing the app, over HTTPS or on localhost.
+- **While listening**: what is playing is also saved to the device in the
+  background after 10 seconds, so a poor connection doesn't interrupt it. These
+  copies are deleted a day after they were last played.
 
 Settings are `BOOKIT_*` environment variables; see
 [`settings.py`](src/bookit/service/settings.py). The ones that matter outside
