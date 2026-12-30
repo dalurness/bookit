@@ -1,9 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { audioUrl, clock, coverUrl, type Article, type Chapter, type Playable } from "./api";
 import { Cover } from "./Cover";
 import { useDownloads } from "./downloads";
+import { atEnd, findLastPlayed, lastPlayed, rememberLast } from "./last";
 import { savePlace } from "./progress";
 import { playable, readQueue, useQueue, useQueueActions } from "./queue";
 
@@ -51,11 +52,10 @@ export function chapterAt(chapters: Chapter[], t: number): number {
 
 /** Where Play starts: the saved place, or the beginning once the end was reached. */
 export function resumePoint(a: Article): number {
-  const atEnd = !!a.duration_seconds && a.position_seconds >= a.duration_seconds - 5;
-  return a.position_seconds > 5 && !atEnd ? a.position_seconds : 0;
+  return a.position_seconds > 5 && !atEnd(a) ? a.position_seconds : 0;
 }
 
-export function PlayerProvider({ children }: { children: ReactNode }) {
+export function PlayerProvider({ username, children }: { username: string; children: ReactNode }) {
   const audio = useRef<HTMLAudioElement | null>(null);
   if (audio.current === null && typeof Audio !== "undefined") {
     audio.current = new Audio();
@@ -64,17 +64,32 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     audio.current.crossOrigin = "anonymous";
   }
   const qc = useQueryClient();
-  const [article, setArticle] = useState<Playable | null>(null);
+  // Starts with what was played last. Its audio is only loaded once it is used.
+  const [article, setArticle] = useState(() => lastPlayed(username));
   const [playing, setPlaying] = useState(false);
-  const [time, setTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [time, setTime] = useState(() => (article ? resumePoint(article) : 0));
+  const [duration, setDuration] = useState(article?.duration_seconds ?? 0);
   const [rate, setRateState] = useState(() => Number(localStorage.getItem("bookit.rate")) || 1);
   const [sleepAt, setSleepAt] = useState<number | null>(null);
   const [expanded, setExpanded] = useState(false);
   const lastSaved = useRef(0);
+  const savedTime = useRef<number | null>(null); // of what is loaded
   const loaded = useRef<Playable | null>(null); // what the audio element holds, ahead of rendering
   const { saved: downloads } = useDownloads();
   const { place } = useQueueActions();
+  // Until something is loaded here, follow what was played on other devices.
+  const { data: last } = useQuery({
+    queryKey: ["articles", "last", username],
+    queryFn: () => findLastPlayed(username),
+    enabled: loaded.current === null,
+  });
+  useEffect(() => {
+    if (last === undefined || loaded.current) return;
+    setArticle(last);
+    setTime(last ? resumePoint(last) : 0);
+    setDuration(last?.duration_seconds ?? 0);
+    if (!last) setExpanded(false);
+  }, [last]);
   useQueue(); // keeps it up to date while something plays, whatever page is open
 
   // The first article in the queue that can play now: without a connection,
@@ -96,6 +111,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const now = Date.now();
       if (!force && now - lastSaved.current < 10_000) return;
       lastSaved.current = now;
+      savedTime.current = el.currentTime;
+      rememberLast(username, { ...article, position_seconds: el.currentTime });
       const finished = el.duration > 0 && el.currentTime >= el.duration - 2;
       void savePlace(article.id, el.currentTime, finished).then(() => {
         if (!force) return;
@@ -104,7 +121,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (finished) qc.invalidateQueries({ queryKey: ["queue"] });
       });
     },
-    [qc],
+    [qc, username],
   );
 
   useEffect(() => {
@@ -120,11 +137,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       save(true);
     };
     const onMeta = () => setDuration(el.duration);
+    // The audio couldn't be loaded, such as without a connection. Back to
+    // waiting, so that the next press of Play loads it again.
+    const onError = () => {
+      if (el.readyState > 0) save(true);
+      loaded.current = null;
+      setPlaying(false);
+    };
+    el.addEventListener("error", onError);
     el.addEventListener("timeupdate", onTime);
     el.addEventListener("play", onPlay);
     el.addEventListener("pause", onPause);
     el.addEventListener("loadedmetadata", onMeta);
     return () => {
+      el.removeEventListener("error", onError);
       el.removeEventListener("timeupdate", onTime);
       el.removeEventListener("play", onPlay);
       el.removeEventListener("pause", onPause);
@@ -132,19 +158,30 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     };
   }, [save]);
 
+  const load = useCallback(
+    (a: Playable, start: number) => {
+      const el = audio.current;
+      if (!el) return;
+      if (loaded.current && !el.ended) save(true);
+      loaded.current = a;
+      savedTime.current = null;
+      el.src = audioUrl(a.id);
+      el.currentTime = start;
+      el.playbackRate = rate;
+      setTime(start);
+      setDuration(a.duration_seconds ?? 0);
+      setArticle(a);
+      rememberLast(username, { ...a, position_seconds: start });
+    },
+    [rate, save, username],
+  );
+
   const play = useCallback(
     (a: Playable, at?: number) => {
       const el = audio.current;
       if (!el) return;
       if (loaded.current?.id !== a.id) {
-        if (loaded.current && !el.ended) save(true);
-        loaded.current = a;
-        el.src = audioUrl(a.id);
-        const start = at ?? resumePoint(a);
-        el.currentTime = start;
-        setTime(start);
-        setDuration(a.duration_seconds ?? 0);
-        setArticle(a);
+        load(a, at ?? resumePoint(a));
       } else if (at !== undefined) {
         el.currentTime = at;
       }
@@ -154,16 +191,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const { items } = readQueue(qc);
       if (items.some((x) => x.id === a.id) && items[0].id !== a.id) place(a, items[0].id);
     },
-    [rate, save, qc, place],
+    [rate, load, qc, place],
   );
 
   const playNext = useCallback(() => {
-    const now = loaded.current;
+    const now = loaded.current ?? article;
     const next = findNext(now?.id);
     if (!next) return;
     if (now && readQueue(qc).items.some((a) => a.id === now.id)) place(now);
     play(next);
-  }, [findNext, place, play, qc]);
+  }, [article, findNext, place, play, qc]);
 
   // Straight from the event, without waiting for anything: phones only let a
   // page with the screen off go on playing if the next audio starts at once.
@@ -182,18 +219,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const toggle = useCallback(() => {
     const el = audio.current;
     if (!el || !article) return;
-    if (el.paused) el.play().catch(() => {});
+    if (!loaded.current) play(article, time);
+    else if (el.paused) el.play().catch(() => {});
     else el.pause();
-  }, [article]);
+  }, [article, play, time]);
 
   const seek = useCallback((t: number) => {
     const el = audio.current;
     if (!el) return;
+    if (!loaded.current && article) return load(article, Math.max(0, Math.min(t, article.duration_seconds ?? t)));
     el.currentTime = Math.max(0, Math.min(t, el.duration || t));
     setTime(el.currentTime);
-  }, []);
+  }, [article, load]);
 
-  const skip = useCallback((d: number) => audio.current && seek(audio.current.currentTime + d), [seek]);
+  const skip = useCallback(
+    (d: number) => audio.current && seek((loaded.current ? audio.current.currentTime : time) + d),
+    [seek, time],
+  );
 
   const setRate = useCallback((r: number) => {
     setRateState(r);
@@ -260,7 +302,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [time, duration, rate]);
 
   useEffect(() => {
-    const flush = () => save(true);
+    // Not again if nothing moved: that would pass off an old place as the
+    // newest, over what was played on another device in the meantime.
+    const flush = () => {
+      if (audio.current?.currentTime !== savedTime.current) save(true);
+    };
     window.addEventListener("pagehide", flush);
     return () => window.removeEventListener("pagehide", flush);
   }, [save]);

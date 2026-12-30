@@ -41,7 +41,7 @@ export function App() {
   if (me.error && !me.data) return <div className="p-8 text-red-400">Couldn't reach Bookit: {me.error.message}</div>;
 
   return (
-    <PlayerProvider>
+    <PlayerProvider username={me.data.username}>
       <Shell offline={me.isError} needsPassword={me.data?.has_password === false}>
         <Routes>
           <Route path="/" element={<LibraryPage />} />
