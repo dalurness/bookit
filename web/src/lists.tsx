@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Link, NavLink } from "react-router";
-import { ApiError, formatDuration, type Article } from "./api";
+import { ApiError, SlowError, formatDuration, type Article } from "./api";
 import { Cover } from "./Cover";
 import { useDownloads } from "./downloads";
 import { QueueToggle, useQueue } from "./queue";
@@ -29,7 +29,7 @@ export function Empty({ children }: { children: ReactNode }) {
 }
 
 export function LoadError({ error }: { error: Error }) {
-  return <p className="text-red-400">{error instanceof ApiError ? error.message : "This needs a connection to Bookit."}</p>;
+  return <p className="text-red-400">{error instanceof ApiError || error instanceof SlowError ? error.message : "This needs a connection to Bookit."}</p>;
 }
 
 export function LibraryTabs() {

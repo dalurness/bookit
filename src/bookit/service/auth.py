@@ -196,7 +196,7 @@ def end_session(db: Session, token: str | None) -> None:
 
 def current_user(
     bookit_session: str | None = Cookie(default=None),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),  # the same one as the route's
 ) -> User:
     """FastAPI dependency: the signed-in user, or 401. Everything but sign-in needs it."""
     if not bookit_session:

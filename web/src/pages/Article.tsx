@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
-import { api, ApiError, audioUrl, formatDuration, modelName, type ArticleDetail } from "../api";
+import { api, ApiError, SlowError, audioUrl, formatDuration, modelName, type ArticleDetail } from "../api";
 import { Cover } from "../Cover";
 import { ContinueWork, WorkProgress } from "../work";
 import { andList, creditLine, VersionList } from "../versions";
@@ -28,8 +28,24 @@ export function ArticlePage() {
     refetchInterval: (q) => (q.state.data && ["queued", "running"].includes(q.state.data.status) ? 2000 : false),
   });
 
-  if (article.isPending) return <p className="text-stone-500">Loading…</p>;
-  if (article.error) return <p className="text-red-400">{article.error.message}</p>;
+  if (article.isPending) {
+    return <p className="text-stone-500">{article.failureReason instanceof SlowError ? "Still loading. The connection is slow…" : "Loading…"}</p>;
+  }
+  // A refresh that didn't get through leaves the page as it is. An answer from
+  // the server, such as that the article is gone, doesn't.
+  const refused = article.error instanceof ApiError && article.error.status < 500;
+  if (article.error && (refused || !article.data)) {
+    return (
+      <div className="space-y-3">
+        <p className="text-red-400">{article.error.message}</p>
+        {!refused && (
+          <button onClick={() => article.refetch()} disabled={article.isFetching} className={SECONDARY}>
+            {article.isFetching ? "Trying…" : "Try again"}
+          </button>
+        )}
+      </div>
+    );
+  }
   return <ArticleView a={article.data} />;
 }
 
