@@ -757,3 +757,27 @@ def a_file(article_id: str) -> str:
 
     with db.session() as s:
         return s.get(db.Article, article_id).audio_file
+
+
+def test_audio_does_not_hold_a_database_connection(clean, monkeypatch):
+    """A stream can stay open for minutes; the pool only has 15 connections."""
+    from fastapi.responses import StreamingResponse
+
+    from bookit.service import db, store
+
+    b = sign_in("listener")
+    with db.session() as s:
+        user = s.query(db.User).one()
+        a = db.Article(url=ARTICLE_URL, submitted_by=user.id, status="ready", audio_file="a.m4a")
+        s.add(a)
+        s.commit()
+        article_id = a.id
+    held = []
+
+    def body():
+        held.append(db.engine().pool.checkedout())
+        yield b"audio"
+
+    monkeypatch.setattr(store, "serve", lambda *_: StreamingResponse(body()))
+    assert b.get(f"/api/articles/{article_id}/audio").content == b"audio"
+    assert held == [0]

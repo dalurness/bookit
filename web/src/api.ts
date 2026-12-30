@@ -126,10 +126,34 @@ export class ApiError extends Error {
   }
 }
 
+/** A read that took too long. */
+export class SlowError extends Error {
+  constructor() {
+    super("The connection is very slow.");
+  }
+}
+
+// Offline phones often hang rather than fail, so reads are given up on. After
+// one that took too long the next ones get longer, for connections that are only slow.
+const PATIENCE = 8000;
+let patience = PATIENCE;
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  if (method !== "GET") return send<T>(method, path, body);
+  try {
+    const answer = await send<T>(method, path, body, AbortSignal.timeout(patience));
+    patience = PATIENCE;
+    return answer;
+  } catch (e) {
+    if (!(e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError"))) throw e;
+    patience = 20_000;
+    throw new SlowError();
+  }
+}
+
+async function send<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, {
-    // Offline phones often hang rather than fail, so give up on reads.
-    signal: method === "GET" ? AbortSignal.timeout(8000) : undefined,
+    signal,
     method,
     credentials: "same-origin",
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },

@@ -35,7 +35,9 @@ log = logging.getLogger("bookit.api")
 
 app = FastAPI(title="Bookit", docs_url="/api/docs", openapi_url="/api/openapi.json")
 
-DB = Annotated[Session, Depends(get_db)]
+# "function": the connection goes back to the pool when the route returns. By
+# default it would be held until the answer is sent, and audio can take minutes.
+DB = Annotated[Session, Depends(get_db, scope="function")]
 Me = Annotated[User, Depends(auth.current_user)]
 
 
@@ -171,6 +173,7 @@ def save_key(provider: str, body: KeyBody, user: Me, db: DB) -> dict[str, Any]:
     looks_like = provider_of_key(key)
     if looks_like and looks_like != provider:
         raise HTTPException(422, f"That looks like a key for {PROVIDERS[looks_like].label}, not {label}.")
+    db.commit()  # don't hold a connection while the provider answers
     ok, warning = check_key(provider, key)
     if not ok:
         raise HTTPException(422, f"{label} says that key is not valid.")
@@ -401,6 +404,7 @@ def _describe_scan(db: Session, user: User, scan_id: uuid.UUID, work: Path, max_
 def scan(body: ScanBody, user: Me, db: DB) -> dict[str, Any]:
     """Measure an article without spending anything: its size, what each of the
     user's providers would cost, and the versions that already exist."""
+    db.commit()  # don't hold a connection while the page is fetched
     try:
         scan_id = scans.scan(user, normalize_url(body.url))
     except (FetchError, scans.ScanError) as e:

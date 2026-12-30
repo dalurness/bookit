@@ -18,7 +18,9 @@ export function LibraryPage() {
   const ready = all.filter((a) => a.status === "ready");
   const listening = ready.filter((a) => a.position_seconds > 5 && !a.finished);
 
-  if (articles.error && !articles.data && !(articles.error instanceof ApiError)) {
+  // Shown from the first failure on, while it goes on trying.
+  const failure = articles.error ?? articles.failureReason;
+  if (failure && !articles.data && !(failure instanceof ApiError)) {
     return (
       <div className="space-y-6">
         <LibraryTabs />
